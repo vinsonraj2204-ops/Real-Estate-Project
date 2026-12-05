@@ -1,0 +1,29 @@
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Database
+*.db
+*.sqlite3
+
+# Node.js
+node_modules/
+dist/
+
+# Vercel
+.vercel/
+
+# IDE and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
