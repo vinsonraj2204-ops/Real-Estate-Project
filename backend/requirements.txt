@@ -4,4 +4,5 @@ sqlalchemy>=2.0,<3
 pydantic>=2.10,<3
 google-genai>=1.0,<2
 python-dotenv>=1.0,<2
+tzdata>=2024.1,<2027
 pytest>=8,<9

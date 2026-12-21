@@ -16,6 +16,12 @@ services:
         value: 3.12.8
       - key: DATABASE_URL
         value: sqlite:////var/data/real_estate.db
+      - key: HAVEN_ENABLE_DEMO_LISTINGS
+        value: "true"
+      - key: CRM_API_URL
+        sync: false
+      - key: CRM_INTEGRATION_TOKEN
+        sync: false
       - key: GEMINI_API_KEY
         sync: false
       - key: ADMIN_API_KEY

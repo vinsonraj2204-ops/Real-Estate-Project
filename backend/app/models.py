@@ -13,6 +13,8 @@ class Property(Base):
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     property_type: Mapped[str] = mapped_column(String(30), nullable=False)
     location: Mapped[str] = mapped_column(String(80), nullable=False, index=True)
+    city: Mapped[str] = mapped_column(String(80), nullable=False, default="Chennai")
+    full_address: Mapped[str] = mapped_column(Text, nullable=False, default="")
     price: Mapped[int] = mapped_column(Integer, nullable=False)
     transaction_type: Mapped[str] = mapped_column(String(12), default="sale")
     bhk: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -26,6 +28,9 @@ class Property(Base):
     possession_date: Mapped[str] = mapped_column(String(30), default="Ready to move")
     description: Mapped[str] = mapped_column(Text, nullable=False)
     image_url: Mapped[str] = mapped_column(Text, nullable=False)
+    contact_name: Mapped[str] = mapped_column(String(100), nullable=False, default="")
+    contact_phone: Mapped[str] = mapped_column(String(40), nullable=False, default="")
+    contact_email: Mapped[str] = mapped_column(String(254), nullable=False, default="")
     is_demo: Mapped[bool] = mapped_column(default=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
@@ -38,8 +43,14 @@ class Conversation(Base):
     __tablename__ = "conversations"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    channel: Mapped[str] = mapped_column(String(20), default="live_chat")
+    external_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    customer_session_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+    ai_control_mode: Mapped[str] = mapped_column(String(20), default="ai")
+    ai_control_version: Mapped[int] = mapped_column(Integer, default=1)
+    crm_linked: Mapped[bool] = mapped_column(default=False)
     messages: Mapped[list["ChatMessage"]] = relationship(
         back_populates="conversation", cascade="all, delete-orphan", order_by="ChatMessage.id"
     )
@@ -53,6 +64,10 @@ class ChatMessage(Base):
     conversation_id: Mapped[str] = mapped_column(ForeignKey("conversations.id"), index=True)
     role: Mapped[str] = mapped_column(String(12), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    external_id: Mapped[str | None] = mapped_column(String(200), unique=True, nullable=True)
+    sender_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    channel: Mapped[str] = mapped_column(String(20), default="web")
+    telegram_reply_markup: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     conversation: Mapped[Conversation] = relationship(back_populates="messages")
 
@@ -72,3 +87,17 @@ class Enquiry(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
     conversation: Mapped[Conversation] = relationship(back_populates="enquiry")
+
+
+class IntegrationOutbox(Base):
+    __tablename__ = "integration_outbox"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    conversation_id: Mapped[str] = mapped_column(ForeignKey("conversations.id"), index=True)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    available_at: Mapped[datetime] = mapped_column(DateTime, default=func.now(), index=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_error: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

@@ -1,0 +1,1296 @@
+.property-workspace {
+  color: var(--ink, var(--agent-ink));
+  margin: 0 auto;
+  max-width: 1410px;
+}
+
+.property-workspace button,
+.property-workspace select,
+.property-workspace input {
+  font: inherit;
+}
+
+.property-workspace button {
+  transition: background .18s ease, border-color .18s ease, color .18s ease, transform .18s ease;
+}
+
+.property-workspace-heading {
+  align-items: flex-end;
+  display: flex;
+  gap: 20px;
+  justify-content: space-between;
+  margin: 4px 0 23px;
+}
+
+.property-workspace-heading h1 {
+  font-family: Inter, sans-serif;
+  font-size: clamp(26px, 3vw, 33px);
+  letter-spacing: -1.2px;
+  line-height: 1.15;
+  margin: 9px 0 6px;
+}
+
+.property-workspace-heading p,
+.property-tool-intro p {
+  color: var(--agent-muted);
+  font-size: 12px;
+  line-height: 1.6;
+  margin: 0;
+}
+
+.property-workspace-actions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px;
+}
+
+.property-connection,
+.property-refresh {
+  align-items: center;
+  background: var(--agent-panel);
+  border: 1px solid var(--agent-surface);
+  border-radius: 20px;
+  color: var(--agent-muted);
+  display: inline-flex;
+  font-size: 10px;
+  gap: 7px;
+  padding: 8px 11px;
+  white-space: nowrap;
+}
+
+.property-connection i {
+  background: var(--agent-warning);
+  border-radius: 50%;
+  height: 7px;
+  width: 7px;
+}
+
+.property-connection.connected i {
+  background: var(--agent-primary);
+}
+
+.property-connection.unavailable i {
+  background: var(--agent-danger);
+}
+
+.property-refresh {
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.property-refresh:hover {
+  background: var(--agent-tint);
+  border-color: var(--agent-tint);
+}
+
+.property-workspace-nav {
+  border-bottom: 1px solid var(--agent-surface);
+  display: flex;
+  gap: 5px;
+  margin-bottom: 22px;
+  overflow-x: auto;
+  padding-bottom: 1px;
+  scrollbar-width: thin;
+}
+
+.property-workspace-nav button {
+  align-items: center;
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  color: var(--agent-muted);
+  cursor: pointer;
+  display: flex;
+  flex: 0 0 auto;
+  font-size: 10px;
+  gap: 7px;
+  padding: 11px 10px;
+}
+
+.property-workspace-nav button:hover {
+  color: var(--agent-primary);
+}
+
+.property-workspace-nav button.active {
+  border-bottom-color: var(--agent-primary);
+  color: var(--agent-primary);
+  font-weight: 700;
+}
+
+.property-workspace-warning {
+  background: var(--agent-warning-bg);
+  border: 1px solid var(--agent-warning-bg);
+  border-radius: 8px;
+  color: var(--agent-warning);
+  font-size: 11px;
+  line-height: 1.5;
+  margin: 0 0 14px;
+  padding: 10px 12px;
+}
+
+.property-search-hero {
+  background: linear-gradient(120deg, var(--agent-tint) 0%, var(--agent-tint) 63%, var(--agent-tint) 100%);
+  border: 1px solid var(--agent-tint);
+  border-radius: 12px;
+  margin-bottom: 16px;
+  padding: 25px 26px 23px;
+}
+
+.property-search-hero h2 {
+  color: var(--agent-primary);
+  font-family: Inter, sans-serif;
+  font-size: clamp(21px, 2.5vw, 28px);
+  letter-spacing: -.8px;
+  margin: 8px 0 5px;
+}
+
+.property-search-hero > p {
+  color: var(--agent-muted);
+  font-size: 11px;
+  margin: 0 0 17px;
+}
+
+.property-search-hero form {
+  align-items: center;
+  background: var(--agent-panel);
+  border: 1px solid var(--agent-line);
+  border-radius: 8px;
+  display: flex;
+  gap: 10px;
+  max-width: 760px;
+  padding: 5px 6px 5px 13px;
+}
+
+.property-search-hero form > svg {
+  color: var(--agent-muted);
+  flex: 0 0 auto;
+}
+
+.property-search-hero input {
+  background: transparent;
+  border: 0;
+  color: var(--agent-muted);
+  flex: 1;
+  font-size: 11px;
+  min-width: 0;
+  outline: 0;
+  padding: 9px 0;
+}
+
+.property-search-hero input::placeholder {
+  color: var(--agent-line);
+}
+
+.property-search-hero form button,
+.property-empty button,
+.property-history-list article > button,
+.property-history-list article > div:last-child button,
+.property-compare-callout button,
+.property-tool-intro-actions > button,
+.property-compare-add select {
+  align-items: center;
+  background: var(--agent-primary);
+  border: 1px solid var(--agent-primary);
+  border-radius: 6px;
+  color: var(--agent-panel);
+  cursor: pointer;
+  display: inline-flex;
+  font-size: 10px;
+  font-weight: 600;
+  gap: 6px;
+  justify-content: center;
+  padding: 9px 14px;
+  white-space: nowrap;
+}
+
+.property-search-hero form button:hover,
+.property-empty button:hover,
+.property-compare-callout button:hover {
+  background: var(--agent-primary);
+}
+
+.property-search-filters {
+  background: var(--agent-panel);
+  border: 1px solid var(--agent-surface);
+  border-radius: 10px;
+  margin-bottom: 18px;
+  padding: 16px;
+}
+
+.property-filter-heading,
+.property-results-toolbar,
+.property-tool-intro-actions {
+  align-items: center;
+  display: flex;
+  justify-content: space-between;
+}
+
+.property-filter-heading {
+  margin-bottom: 13px;
+}
+
+.property-filter-heading h2 {
+  align-items: center;
+  color: var(--agent-muted);
+  display: flex;
+  font-family: Inter, sans-serif;
+  font-size: 12px;
+  gap: 7px;
+  margin: 0;
+}
+
+.property-filter-heading h2 span {
+  align-items: center;
+  background: var(--agent-tint);
+  border-radius: 50%;
+  color: var(--agent-primary);
+  display: inline-flex;
+  font: 10px "Inter", sans-serif;
+  height: 19px;
+  justify-content: center;
+  width: 19px;
+}
+
+.property-filter-heading > button,
+.property-comparison thead button {
+  background: transparent;
+  border: 0;
+  color: var(--agent-muted);
+  cursor: pointer;
+  font-size: 10px;
+  padding: 5px;
+}
+
+.property-filter-grid {
+  display: grid;
+  gap: 11px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.property-filter-grid label,
+.property-mortgage-inputs label,
+.property-compare-add label {
+  color: var(--agent-muted);
+  display: grid;
+  font-size: 9px;
+  gap: 6px;
+}
+
+.property-filter-grid select,
+.property-filter-grid input,
+.property-mortgage-inputs select,
+.property-mortgage-inputs input,
+.property-compare-add select {
+  background: var(--agent-panel);
+  border: 1px solid var(--agent-surface);
+  border-radius: 6px;
+  color: var(--agent-muted);
+  font-size: 10px;
+  min-height: 35px;
+  min-width: 0;
+  padding: 7px 9px;
+  width: 100%;
+}
+
+.property-filter-grid select:focus,
+.property-filter-grid input:focus,
+.property-mortgage-inputs select:focus,
+.property-mortgage-inputs input:focus,
+.property-compare-add select:focus {
+  border-color: var(--agent-line);
+  outline: 2px solid var(--agent-tint);
+}
+
+.property-filter-error {
+  color: var(--agent-danger);
+  font-size: 10px;
+  margin: 11px 0 0;
+}
+
+.property-results-toolbar {
+  gap: 14px;
+  margin: 18px 0 12px;
+}
+
+.property-results-toolbar h2 {
+  font-family: Inter, sans-serif;
+  font-size: 15px;
+  letter-spacing: -.2px;
+  margin: 0 0 4px;
+}
+
+.property-results-toolbar p {
+  color: var(--agent-line);
+  font-size: 9px;
+  margin: 0;
+}
+
+.property-results-toolbar > div:last-child {
+  align-items: center;
+  display: flex;
+  gap: 5px;
+}
+
+.property-results-toolbar label {
+  align-items: center;
+  color: var(--agent-muted);
+  display: flex;
+  gap: 6px;
+  margin-right: 5px;
+}
+
+.property-results-toolbar select {
+  appearance: none;
+  background: var(--agent-panel);
+  border: 1px solid var(--agent-surface);
+  border-radius: 6px;
+  color: var(--agent-muted);
+  cursor: pointer;
+  font-size: 9px;
+  max-width: 155px;
+  padding: 8px 7px;
+}
+
+.property-results-toolbar > div:last-child > button {
+  background: var(--agent-panel);
+  border: 1px solid var(--agent-surface);
+  border-radius: 6px;
+  color: var(--agent-muted);
+  cursor: pointer;
+  font-size: 9px;
+  padding: 7px 9px;
+}
+
+.property-results-toolbar > div:last-child > button.selected {
+  background: var(--agent-tint);
+  border-color: var(--agent-tint);
+  color: var(--agent-primary);
+}
+
+.property-compare-callout {
+  align-items: center;
+  background: var(--agent-tint);
+  border: 1px solid var(--agent-tint);
+  border-radius: 7px;
+  color: var(--agent-muted);
+  display: flex;
+  font-size: 10px;
+  justify-content: space-between;
+  margin-bottom: 12px;
+  padding: 8px 10px;
+}
+
+.property-compare-callout button {
+  padding: 6px 9px;
+}
+
+.search-property-grid {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.search-property-grid.list {
+  grid-template-columns: 1fr;
+}
+
+.search-property-card {
+  background: var(--agent-panel);
+  border: 1px solid var(--agent-surface);
+  border-radius: 10px;
+  min-width: 0;
+  overflow: hidden;
+  transition: box-shadow .2s ease, transform .2s ease;
+}
+
+.search-property-card:hover {
+  box-shadow: 0 8px 22px var(--agent-shadow);
+  transform: translateY(-2px);
+}
+
+.search-property-grid.list .search-property-card {
+  display: grid;
+  grid-template-columns: minmax(180px, 30%) minmax(0, 1fr);
+}
+
+.search-property-grid.list .search-property-image {
+  height: 100%;
+  min-height: 190px;
+}
+
+.search-property-image {
+  background: var(--agent-tint);
+  border: 0;
+  display: block;
+  height: 168px;
+  overflow: hidden;
+  padding: 0;
+  position: relative;
+  text-align: left;
+  width: 100%;
+}
+
+.search-property-image > img {
+  height: 100%;
+  object-fit: cover;
+  transition: transform .35s ease;
+  width: 100%;
+}
+
+.search-property-card:hover .search-property-image > img {
+  transform: scale(1.035);
+}
+
+.search-image-placeholder,
+.search-details-placeholder {
+  align-items: center;
+  color: var(--agent-line);
+  display: flex;
+  flex-direction: column;
+  font-size: 10px;
+  gap: 7px;
+  height: 100%;
+  justify-content: center;
+}
+
+.property-source {
+  background: var(--agent-warning-bg);
+  border: 1px solid var(--agent-warning-bg);
+  border-radius: 12px;
+  color: var(--agent-warning);
+  display: inline-flex;
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: .2px;
+  line-height: 1.2;
+  padding: 5px 8px;
+  white-space: nowrap;
+}
+
+.search-property-image > .property-source {
+  left: 10px;
+  position: absolute;
+  top: 10px;
+}
+
+.property-source.live {
+  background: var(--agent-tint);
+  border-color: var(--agent-tint);
+  color: var(--agent-primary);
+}
+
+.search-property-body {
+  padding: 13px;
+}
+
+.search-property-price,
+.search-details-price {
+  color: var(--agent-primary);
+  font-family: Inter, sans-serif;
+  font-size: 17px;
+  font-weight: 800;
+  letter-spacing: -.45px;
+}
+
+.search-property-title {
+  background: transparent;
+  border: 0;
+  color: var(--agent-muted);
+  cursor: pointer;
+  display: block;
+  font-family: Inter, sans-serif;
+  font-size: 12px;
+  font-weight: 700;
+  margin: 5px 0 4px;
+  max-width: 100%;
+  overflow: hidden;
+  padding: 0;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.search-property-title:hover {
+  color: var(--agent-primary);
+}
+
+.search-recommendation-note {
+  color: var(--agent-muted);
+  font-size: 8px;
+  line-height: 1.5;
+  margin: 0 0 7px;
+}
+
+.search-property-location {
+  align-items: center;
+  color: var(--agent-muted);
+  display: flex;
+  font-size: 9px;
+  gap: 4px;
+  line-height: 1.45;
+  margin: 0;
+}
+
+.search-property-location svg {
+  flex: 0 0 auto;
+}
+
+.search-property-specs {
+  align-items: center;
+  border-bottom: 1px solid var(--agent-surface);
+  border-top: 1px solid var(--agent-surface);
+  color: var(--agent-muted);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 9px;
+  gap: 11px;
+  margin: 10px 0;
+  padding: 8px 0;
+}
+
+.search-property-specs span {
+  align-items: center;
+  display: flex;
+  gap: 4px;
+}
+
+.search-property-specs svg {
+  color: var(--agent-muted);
+}
+
+.search-property-status {
+  align-items: center;
+  color: var(--agent-muted);
+  display: flex;
+  font-size: 8px;
+  gap: 6px;
+  margin: 0;
+}
+
+.availability-indicator {
+  background: var(--agent-warning);
+  border-radius: 50%;
+  height: 6px;
+  width: 6px;
+}
+
+.availability-indicator.available {
+  background: var(--agent-primary);
+}
+
+.search-property-actions {
+  border-top: 1px solid var(--agent-surface);
+  display: flex;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 9px;
+}
+
+.search-property-actions button,
+.search-details-actions button {
+  align-items: center;
+  background: var(--agent-panel);
+  border: 1px solid var(--agent-surface);
+  border-radius: 6px;
+  color: var(--agent-muted);
+  cursor: pointer;
+  display: inline-flex;
+  flex: 1;
+  font-size: 9px;
+  gap: 5px;
+  justify-content: center;
+  min-width: 0;
+  padding: 7px 5px;
+}
+
+.search-property-actions button:hover,
+.search-details-actions button:hover {
+  background: var(--agent-tint);
+  border-color: var(--agent-tint);
+  color: var(--agent-primary);
+}
+
+.search-property-actions button.selected,
+.search-details-actions button.selected {
+  background: var(--agent-tint);
+  color: var(--agent-primary);
+}
+
+.search-property-actions button:disabled,
+.search-details-actions button:disabled {
+  cursor: not-allowed;
+  opacity: .48;
+}
+
+.search-property-booking-actions {
+  display: grid;
+  gap: 6px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-top: 7px;
+}
+
+.search-property-booking-actions button {
+  align-items: center;
+  background: var(--agent-panel);
+  border: 1px solid var(--agent-surface);
+  border-radius: 6px;
+  color: var(--agent-muted);
+  cursor: pointer;
+  display: inline-flex;
+  font-size: 9px;
+  gap: 4px;
+  justify-content: center;
+  min-width: 0;
+  padding: 8px 4px;
+  white-space: nowrap;
+}
+
+.search-property-booking-actions button:hover {
+  background: var(--agent-tint);
+  border-color: var(--agent-tint);
+  color: var(--agent-primary);
+}
+
+.search-property-booking-actions button:last-child {
+  background: var(--agent-primary);
+  border-color: var(--agent-primary);
+  color: var(--agent-panel);
+}
+
+.search-property-booking-actions button:last-child:hover {
+  filter: brightness(.96);
+}
+
+.property-empty {
+  align-items: center;
+  background: var(--agent-panel);
+  border: 1px dashed var(--agent-tint);
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  margin: 16px 0;
+  min-height: 220px;
+  padding: 28px;
+  text-align: center;
+}
+
+.property-empty > span {
+  align-items: center;
+  background: var(--agent-tint);
+  border-radius: 50%;
+  color: var(--agent-muted);
+  display: flex;
+  height: 43px;
+  justify-content: center;
+  width: 43px;
+}
+
+.property-empty h3 {
+  color: var(--agent-muted);
+  font-family: Inter, sans-serif;
+  font-size: 14px;
+  margin: 12px 0 4px;
+}
+
+.property-empty p {
+  color: var(--agent-muted);
+  font-size: 10px;
+  line-height: 1.6;
+  margin: 0 0 12px;
+  max-width: 420px;
+}
+
+.property-empty button {
+  padding: 8px 11px;
+}
+
+.property-tool-intro {
+  margin: 6px 0 18px;
+}
+
+.property-tool-intro h2 {
+  color: var(--agent-muted);
+  font-family: Inter, sans-serif;
+  font-size: 19px;
+  letter-spacing: -.45px;
+  margin: 0 0 5px;
+}
+
+.property-tool-intro-actions {
+  align-items: flex-end;
+  gap: 15px;
+}
+
+.property-tool-intro-actions > button {
+  background: var(--agent-panel);
+  border-color: var(--agent-surface);
+  color: var(--agent-muted);
+}
+
+.property-tool-intro-actions > button:hover {
+  background: var(--agent-tint);
+}
+
+.property-compare-add {
+  background: var(--agent-panel);
+  border: 1px solid var(--agent-surface);
+  border-radius: 8px;
+  margin-bottom: 14px;
+  max-width: 560px;
+  padding: 13px;
+}
+
+.property-compare-add select {
+  background: var(--agent-panel);
+  color: var(--agent-muted);
+  cursor: pointer;
+  font-weight: 400;
+}
+
+.property-comparison-wrap {
+  border: 1px solid var(--agent-surface);
+  border-radius: 9px;
+  max-width: 100%;
+  overflow: auto;
+}
+
+.property-comparison {
+  background: var(--agent-panel);
+  border-collapse: collapse;
+  min-width: 540px;
+  text-align: left;
+  width: 100%;
+}
+
+.property-comparison th,
+.property-comparison td {
+  border-bottom: 1px solid var(--agent-surface);
+  color: var(--agent-muted);
+  font-size: 10px;
+  line-height: 1.5;
+  padding: 11px 13px;
+  vertical-align: top;
+}
+
+.property-comparison thead th {
+  background: var(--agent-tint);
+  color: var(--agent-muted);
+  font-family: Inter, sans-serif;
+  font-size: 10px;
+  min-width: 150px;
+}
+
+.property-comparison thead th:first-child {
+  min-width: 120px;
+}
+
+.property-comparison thead th button {
+  display: block;
+  padding-left: 0;
+}
+
+.property-comparison tbody th {
+  color: var(--agent-muted);
+  font-weight: 600;
+  min-width: 120px;
+}
+
+.property-comparison tr:last-child > * {
+  border-bottom: 0;
+}
+
+.property-history-list {
+  display: grid;
+  gap: 9px;
+}
+
+.property-history-list article,
+.property-booking-status {
+  align-items: center;
+  background: var(--agent-panel);
+  border: 1px solid var(--agent-surface);
+  border-radius: 8px;
+  display: flex;
+  gap: 14px;
+  justify-content: space-between;
+  padding: 13px 15px;
+}
+
+.property-history-list h3,
+.property-booking-status h3 {
+  color: var(--agent-muted);
+  font-family: Inter, sans-serif;
+  font-size: 12px;
+  margin: 7px 0 4px;
+}
+
+.property-history-list p,
+.property-booking-status p {
+  color: var(--agent-muted);
+  font-size: 9px;
+  line-height: 1.5;
+  margin: 3px 0;
+}
+
+.property-history-list time {
+  color: var(--agent-line);
+  display: inline-block;
+  font-size: 8px;
+  margin-top: 6px;
+}
+
+.property-history-list article > button,
+.property-history-list article > div:last-child button {
+  background: var(--agent-panel);
+  border: 1px solid var(--agent-surface);
+  color: var(--agent-muted);
+  flex: 0 0 auto;
+  padding: 8px 10px;
+}
+
+.property-history-list article > div:last-child {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 5px;
+}
+
+.property-history-list article > div:last-child button:last-child {
+  color: var(--agent-muted);
+}
+
+.property-mortgage-layout {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: minmax(0, 1.1fr) minmax(240px, .9fr);
+}
+
+.property-mortgage-inputs,
+.property-mortgage-results,
+.property-amortization {
+  background: var(--agent-panel);
+  border: 1px solid var(--agent-surface);
+  border-radius: 9px;
+  padding: 16px;
+}
+
+.property-mortgage-inputs {
+  display: grid;
+  gap: 11px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.property-mortgage-inputs label:first-child {
+  grid-column: 1 / -1;
+}
+
+.property-mortgage-inputs > p {
+  color: var(--agent-muted);
+  font-size: 10px;
+  margin: 0;
+}
+
+.property-mortgage-inputs > p strong {
+  color: var(--agent-primary);
+}
+
+.property-mortgage-results {
+  background: var(--agent-tint);
+  border-color: var(--agent-tint);
+}
+
+.property-mortgage-results > span {
+  color: var(--agent-muted);
+  display: block;
+  font-size: 10px;
+}
+
+.property-mortgage-results > strong {
+  color: var(--agent-primary);
+  display: block;
+  font-family: Inter, sans-serif;
+  font-size: clamp(23px, 3vw, 31px);
+  letter-spacing: -1px;
+  margin: 7px 0 14px;
+}
+
+.property-mortgage-results dl {
+  border-top: 1px solid var(--agent-tint);
+  margin: 0;
+}
+
+.property-mortgage-results dl div {
+  align-items: center;
+  border-bottom: 1px solid var(--agent-tint);
+  display: flex;
+  font-size: 9px;
+  justify-content: space-between;
+  padding: 8px 0;
+}
+
+.property-mortgage-results dt {
+  color: var(--agent-muted);
+}
+
+.property-mortgage-results dd {
+  color: var(--agent-muted);
+  font-weight: 700;
+  margin: 0;
+}
+
+.property-mortgage-results > p {
+  color: var(--agent-muted);
+  font-size: 8px;
+  line-height: 1.55;
+  margin: 11px 0 0;
+}
+
+.property-mortgage-error {
+  color: var(--agent-danger) !important;
+  font-size: 10px !important;
+  line-height: 1.55;
+  margin: 0 !important;
+}
+
+.property-amortization {
+  grid-column: 1 / -1;
+}
+
+.property-amortization h3,
+.search-details-amenities h3,
+.search-nearby h3 {
+  align-items: center;
+  color: var(--agent-muted);
+  display: flex;
+  font-family: Inter, sans-serif;
+  font-size: 11px;
+  gap: 7px;
+  margin: 0 0 10px;
+}
+
+.property-source-summary {
+  align-items: center;
+  border-top: 1px solid var(--agent-surface);
+  color: var(--agent-muted);
+  display: flex;
+  flex-wrap: wrap;
+  font-size: 8px;
+  gap: 13px;
+  margin-top: 20px;
+  padding-top: 12px;
+}
+
+.property-source-summary span {
+  align-items: center;
+  display: flex;
+  gap: 6px;
+}
+
+.property-source-summary i {
+  border-radius: 50%;
+  height: 6px;
+  width: 6px;
+}
+
+.demo-dot {
+  background: var(--agent-warning);
+}
+
+.live-dot {
+  background: var(--agent-primary);
+}
+
+.property-booking-status {
+  align-items: flex-start;
+  flex-direction: column;
+  max-width: 560px;
+}
+
+.property-booking-status h3 {
+  font-size: 15px;
+  margin: 0;
+}
+
+.property-booking-status button {
+  background: var(--agent-tint);
+  border: 1px solid var(--agent-tint);
+  border-radius: 6px;
+  color: var(--agent-primary);
+  cursor: pointer;
+  font-size: 9px;
+  padding: 8px 10px;
+}
+
+.search-modal-backdrop {
+  align-items: center;
+  background: var(--agent-scrim);
+  display: flex;
+  inset: 0;
+  justify-content: center;
+  padding: 22px;
+  position: fixed;
+  z-index: 60;
+}
+
+.search-details-modal {
+  background: var(--agent-panel);
+  border-radius: 12px;
+  box-shadow: 0 25px 80px var(--agent-scrim);
+  max-height: min(90vh, 850px);
+  max-width: 780px;
+  overflow: auto;
+  position: relative;
+  width: 100%;
+}
+
+.search-modal-close {
+  align-items: center;
+  background: var(--agent-overlay);
+  border: 1px solid var(--agent-surface);
+  border-radius: 50%;
+  color: var(--agent-muted);
+  cursor: pointer;
+  display: flex;
+  height: 34px;
+  justify-content: center;
+  position: absolute;
+  right: 12px;
+  top: 12px;
+  width: 34px;
+  z-index: 1;
+}
+
+.search-details-image,
+.search-details-placeholder {
+  background: var(--agent-tint);
+  height: min(34vh, 280px);
+  object-fit: cover;
+  width: 100%;
+}
+
+.search-details-content {
+  padding: 20px 22px 22px;
+}
+
+.search-details-badges {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.search-details-content h2 {
+  color: var(--agent-muted);
+  font-family: Inter, sans-serif;
+  font-size: 22px;
+  letter-spacing: -.6px;
+  margin: 10px 0 5px;
+}
+
+.search-details-price {
+  font-size: 21px;
+  margin: 14px 0;
+}
+
+.search-details-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-bottom: 13px;
+}
+
+.search-details-facts span,
+.search-details-amenities span {
+  background: var(--agent-tint);
+  border: 1px solid var(--agent-surface);
+  border-radius: 5px;
+  color: var(--agent-muted);
+  font-size: 9px;
+  padding: 6px 8px;
+}
+
+.search-details-address,
+.search-details-description {
+  color: var(--agent-muted);
+  font-size: 10px;
+  line-height: 1.65;
+}
+
+.search-details-amenities {
+  margin: 15px 0;
+}
+
+.search-details-amenities > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.search-details-amenities h3 {
+  margin-bottom: 8px;
+}
+
+.search-details-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin: 16px 0;
+}
+
+.search-details-actions button {
+  flex: 1 1 130px;
+  padding: 9px;
+}
+
+.search-details-actions button.primary {
+  background: var(--agent-primary);
+  border-color: var(--agent-primary);
+  color: var(--agent-panel);
+}
+
+.search-details-actions button.primary:hover {
+  background: var(--agent-primary);
+}
+
+.search-nearby {
+  background: var(--agent-surface);
+  border: 1px solid var(--agent-surface);
+  border-radius: 7px;
+  padding: 12px;
+}
+
+.search-nearby h3 {
+  margin-bottom: 7px;
+}
+
+.search-nearby p {
+  align-items: flex-start;
+  color: var(--agent-muted);
+  display: flex;
+  font-size: 9px;
+  gap: 6px;
+  line-height: 1.55;
+  margin: 0;
+}
+
+.search-nearby p svg {
+  color: var(--agent-muted);
+  flex: 0 0 auto;
+}
+
+@media (max-width: 1100px) {
+  .search-property-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .property-filter-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 760px) {
+  .property-workspace-heading {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .property-workspace-nav {
+    margin-left: -5px;
+  }
+
+  .property-filter-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .property-mortgage-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .property-amortization {
+    grid-column: auto;
+  }
+}
+
+@media (max-width: 540px) {
+  .property-search-hero {
+    padding: 19px 15px;
+  }
+
+  .property-search-hero form {
+    flex-wrap: wrap;
+  }
+
+  .property-search-hero form input {
+    flex-basis: calc(100% - 35px);
+  }
+
+  .property-search-hero form button {
+    flex: 1 0 100%;
+  }
+
+  .property-filter-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .property-results-toolbar {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .property-results-toolbar > div:last-child {
+    flex-wrap: wrap;
+  }
+
+  .search-property-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .search-property-grid.list .search-property-card {
+    display: block;
+  }
+
+  .search-property-image {
+    height: 190px;
+  }
+
+  .property-history-list article,
+  .property-history-list article > div:last-child {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .property-history-list article > div:last-child {
+    flex-direction: row;
+    width: 100%;
+  }
+
+  .property-history-list article > div:last-child button {
+    flex: 1;
+  }
+
+  .property-mortgage-inputs {
+    grid-template-columns: 1fr;
+  }
+
+  .property-mortgage-inputs label:first-child {
+    grid-column: auto;
+  }
+
+  .search-details-content {
+    padding: 17px 15px;
+  }
+
+  .search-modal-backdrop {
+    padding: 10px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .property-workspace *,
+  .property-workspace *::before,
+  .property-workspace *::after {
+    animation-duration: .01ms !important;
+    scroll-behavior: auto !important;
+    transition-duration: .01ms !important;
+  }
+}
