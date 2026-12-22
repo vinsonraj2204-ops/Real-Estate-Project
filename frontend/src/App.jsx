@@ -1912,7 +1912,6 @@ function App() {
                               </button>
                             ))}
                           </div>
-                          <TelegramConnectionCard />
                         </div>
                       ) : messages.map((item) => (
                         <ChatBubble
