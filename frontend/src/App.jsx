@@ -309,8 +309,14 @@ function PropertyCard({ property, onViewDetails, onRequestVisit }) {
   );
 }
 
-function TelegramConnectionCard({ compact = false }) {
+function TelegramConnectionCard({
+  compact = false,
+  booking = false,
+  username = TELEGRAM_USERNAME,
+  link = TELEGRAM_LINK,
+}) {
   const [copyStatus, setCopyStatus] = useState("");
+  const displayUsername = username.startsWith("@") ? username : `@${username}`;
 
   async function copyUsername() {
     try {
@@ -318,7 +324,7 @@ function TelegramConnectionCard({ compact = false }) {
         setCopyStatus("Clipboard access is unavailable. Select the username to copy it.");
         return;
       }
-      await navigator.clipboard.writeText(TELEGRAM_USERNAME);
+      await navigator.clipboard.writeText(displayUsername);
       setCopyStatus("Username copied.");
     } catch (issue) {
       setCopyStatus("Could not copy the username. Select it and copy it manually.");
@@ -326,16 +332,16 @@ function TelegramConnectionCard({ compact = false }) {
   }
 
   return (
-    <section className={`telegram-connect-card${compact ? " telegram-connect-card-compact" : ""}`}>
+    <section className={`telegram-connect-card${compact ? " telegram-connect-card-compact" : ""}${booking ? " telegram-connect-card-booking" : ""}`}>
       <div className="telegram-connect-copy">
-        <span className="telegram-connect-kicker">{compact ? "TELEGRAM INTEGRATION" : "OFFICIAL TELEGRAM BOT"}</span>
-        {!compact && <h3>Connect with ShinecoreX CRM Bot</h3>}
-        <strong className="telegram-connect-name">{CHATBOT_NAME}</strong>
+        <span className="telegram-connect-kicker">{booking ? "BOOKING SUPPORT" : compact ? "TELEGRAM INTEGRATION" : "OFFICIAL TELEGRAM BOT"}</span>
+        {(!compact || booking) && <h3>Connect with {CHATBOT_NAME}</h3>}
+        {!booking && <strong className="telegram-connect-name">{CHATBOT_NAME}</strong>}
         {!compact && <p>Scan the QR code to connect with our official ShinecoreX CRM Bot on Telegram.</p>}
-        <a className="telegram-connect-username" href={TELEGRAM_LINK} target="_blank" rel="noreferrer">{TELEGRAM_USERNAME}</a>
+        <a className="telegram-connect-username" href={link} target="_blank" rel="noreferrer">{displayUsername}</a>
         {!compact && <p className="telegram-scan-help">On desktop, scan with your phone’s Telegram app. On mobile, tap Open Telegram.</p>}
         <div className="telegram-connect-actions">
-          <a className="telegram-open-link" href={TELEGRAM_LINK} target="_blank" rel="noreferrer">
+          <a className="telegram-open-link" href={link} target="_blank" rel="noreferrer">
             <Send size={14} /> Open Telegram <ArrowUpRight size={13} />
           </a>
           <button type="button" className="telegram-copy-button" onClick={copyUsername}>
@@ -345,11 +351,11 @@ function TelegramConnectionCard({ compact = false }) {
         </div>
         {copyStatus && <span className="telegram-copy-status" role="status">{copyStatus}</span>}
       </div>
-      {!compact && (
+      {(!compact || booking) && (
         <div className="telegram-qr-frame">
           <img
             src="/assets/shinecorex-crm-bot-telegram.jpeg"
-            alt="Official Telegram QR code for @SHINECOREX_CRM_BOT"
+            alt={`Official Telegram QR code for ${displayUsername}`}
             loading="eager"
           />
         </div>
@@ -381,7 +387,7 @@ function ChatBubble({
   return (
     <div className={`chat-row ${ownMessage ? "chat-row-own" : aiMessage ? "chat-row-ai" : "chat-row-customer"}`}>
       {!ownMessage && <div className="assistant-avatar small">{aiMessage ? <Sparkles size={15} /> : <Users size={15} />}</div>}
-      <div className={`chat-bubble ${ownMessage ? "employee-bubble" : aiMessage ? "ai-bubble" : "customer-bubble"}`}>
+      <div className={`chat-bubble ${ownMessage ? "employee-bubble" : aiMessage ? "ai-bubble" : "customer-bubble"} ${item.bookingConfirmation ? "chat-bubble-booking-confirmation" : ""}`}>
         {aiMessage && <span className="chat-ai-label">{CHATBOT_NAME}</span>}
         {item.role === "user" ? <div className="bubble-text">{item.content}</div> : <MarkdownMessage>{item.content}</MarkdownMessage>}
         {item.properties?.length > 0 && (
@@ -447,22 +453,24 @@ function ChatBubble({
                 <button type="button" className="secondary" onClick={onDeclineTeamChat}>No, Thank You</button>
               </div>
             )}
-            <div className="telegram-booking-enquiry">
-              <strong>ShinecoreX CRM</strong>
-              <span>You can check your property booking details through our Telegram bot.</span>
-              {telegramBotLink ? (
-                <>
-                  <span className="telegram-booking-username">@{telegramBotUsername}</span>
-                  <a href={telegramBotLink} target="_blank" rel="noopener noreferrer">Open ShinecoreX CRM</a>
-                </>
-              ) : (
+            {telegramBotLink ? (
+              <TelegramConnectionCard
+                compact
+                booking
+                username={telegramBotUsername}
+                link={telegramBotLink}
+              />
+            ) : (
+              <div className="telegram-booking-enquiry">
+                <strong>ShinecoreX CRM</strong>
+                <span>You can check your property booking details through our Telegram bot.</span>
                 <span className="telegram-booking-unavailable">
                   {item.bookingConfirmation.telegramBotUnavailable
                     ? "Telegram booking enquiry is temporarily unavailable."
                     : "Telegram bot is not currently configured."}
                 </span>
-              )}
-            </div>
+              </div>
+            )}
           </div>
         )}
         {item.role === "assistant" && item.properties?.length > 0 && (
@@ -1491,6 +1499,7 @@ function App() {
         booking,
         chatRequested: false,
       });
+      forceChatScroll.current = true;
       setMessages((old) => [
         ...old.filter((item) => !item.bookingSummary),
         {
