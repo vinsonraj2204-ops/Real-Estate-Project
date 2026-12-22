@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
@@ -148,13 +148,22 @@ def _upgrade_existing_schema(database_engine: Engine) -> None:
                         f"ALTER TABLE {table_name} DROP COLUMN {column_name}"
                     ))
 app = FastAPI(title="Haven Real Estate Enquiry Agent", version="1.0.0", lifespan=lifespan)
-configured_origins = [
-    origin.strip()
-    for origin in os.getenv("CORS_ORIGINS", "").split(",")
-    if origin.strip()
-]
-default_origins = ["http://localhost:5173", "http://localhost:5174"]
-origins = list(dict.fromkeys([*default_origins, *configured_origins]))
+
+
+def cors_origins_for_environment(node_env: str | None, configured: str) -> list[str]:
+    development_origins = (
+        []
+        if (node_env or "").strip().casefold() == "production"
+        else ["http://localhost:5173", "http://localhost:5174"]
+    )
+    configured_origins = [origin.strip() for origin in configured.split(",") if origin.strip()]
+    return list(dict.fromkeys([*development_origins, *configured_origins]))
+
+
+origins = cors_origins_for_environment(
+    os.getenv("NODE_ENV"),
+    os.getenv("CORS_ORIGINS", ""),
+)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
@@ -2535,49 +2544,96 @@ def request_chat_human_assistance(
     }
 
 
+def _log_site_visit_booking(
+    level: int,
+    event: str,
+    stage: str,
+    property_source: str,
+    source_property_id: str | None,
+    *,
+    status: int | None = None,
+    code: str | None = None,
+) -> None:
+    logger.log(
+        level,
+        "site_visit_booking event=%s stage=%s property_source=%s property_id=%s status=%s code=%s",
+        event,
+        stage,
+        property_source,
+        source_property_id or "unknown",
+        status if status is not None else "-",
+        code or "-",
+    )
+
+
 @app.post("/api/chat/site-visit-bookings")
 def create_chat_site_visit_booking(
     payload: ChatBookingCreateRequest,
     db: Session = Depends(get_db),
 ) -> dict:
     telegram_booking = payload.customer_requirements.strip() == "Site visit requested through Telegram."
-    if telegram_booking:
-        logger.info("Telegram site-visit booking submission received.")
-    else:
-        logger.info(
-            "Booking submission received: conversation=%s property_source=%s property_id=%s name=%s phone_present=%s email_present=%s",
-            payload.conversation_id,
-            payload.property_source,
-            payload.original_source_property_id or payload.property_id,
-            bool(payload.customer_name.strip()),
-            bool(payload.phone.strip()),
-            bool(payload.customer_email.strip()),
-        )
-    conversation = db.get(Conversation, payload.conversation_id)
-    if conversation is None:
-        raise HTTPException(status_code=404, detail="Conversation not found.")
-    try:
-        control = get_crm_conversation_state(db, payload.conversation_id)
-    except (CRMRequestError, ValueError, TypeError) as error:
-        raise HTTPException(status_code=503, detail="The property team is temporarily unavailable.") from error
-    if control["mode"] != "ai" or control.get("waiting_for_employee"):
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "code": "CONVERSATION_WITH_TEAM",
-                "message": "This conversation is already with the property team. Please continue with them to schedule the visit.",
-            },
-        )
-
+    source_property_id = payload.original_source_property_id or payload.property_id
+    _log_site_visit_booking(
+        logging.INFO,
+        "received",
+        "property_validation",
+        payload.property_source,
+        source_property_id,
+    )
     original_property_id = payload.original_source_property_id or payload.property_id
     if payload.property_source == "CRM" and original_property_id != payload.property_id:
-        raise HTTPException(status_code=422, detail="The property source ID does not match the selected property.")
+        _log_site_visit_booking(
+            logging.WARNING,
+            "failed",
+            "property_validation",
+            payload.property_source,
+            source_property_id,
+            status=422,
+            code="INVALID_PROPERTY_SOURCE_ID",
+        )
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "INVALID_PROPERTY_SOURCE_ID",
+                "message": "The selected CRM property reference is inconsistent. Refresh the listing and try again.",
+            },
+        )
     if payload.property_source == "LOCAL_AI":
         if payload.property_id is not None or not original_property_id:
-            raise HTTPException(status_code=422, detail="Local properties must use their local source ID, not a CRM property ID.")
+            _log_site_visit_booking(
+                logging.WARNING,
+                "failed",
+                "property_validation",
+                payload.property_source,
+                source_property_id,
+                status=422,
+                code="INVALID_LOCAL_PROPERTY_REFERENCE",
+            )
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "INVALID_LOCAL_PROPERTY_REFERENCE",
+                    "message": "The Haven property reference is invalid. Refresh the listings and select the property again.",
+                },
+            )
         local_property = db.get(Property, original_property_id)
         if local_property is None or not local_property.is_demo:
-            raise HTTPException(status_code=404, detail="The selected Haven property could not be found.")
+            _log_site_visit_booking(
+                logging.WARNING,
+                "failed",
+                "property_validation",
+                payload.property_source,
+                source_property_id,
+                status=404,
+                code="LOCAL_PROPERTY_NOT_FOUND",
+            )
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "code": "LOCAL_PROPERTY_NOT_FOUND",
+                    "message": "That Haven property is no longer available. Refresh the listings and select a current property.",
+                },
+            )
         property_snapshot = {
             "property_id": local_property.id,
             "property_name": local_property.name,
@@ -2590,16 +2646,115 @@ def create_chat_site_visit_booking(
         }
     else:
         if not original_property_id:
-            raise HTTPException(status_code=422, detail="A CRM property source ID is required.")
+            _log_site_visit_booking(
+                logging.WARNING,
+                "failed",
+                "property_validation",
+                payload.property_source,
+                source_property_id,
+                status=422,
+                code="CRM_PROPERTY_SOURCE_ID_REQUIRED",
+            )
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "CRM_PROPERTY_SOURCE_ID_REQUIRED",
+                    "message": "Choose a current CRM property before submitting the visit request.",
+                },
+            )
         property_snapshot = (
             payload.property_snapshot.model_dump()
             if payload.property_snapshot
             else None
         )
 
+    stage = "conversation_lookup"
+    conversation = db.get(Conversation, payload.conversation_id)
+    if conversation is None:
+        try:
+            UUID(payload.conversation_id)
+        except ValueError:
+            _log_site_visit_booking(
+                logging.WARNING,
+                "failed",
+                stage,
+                payload.property_source,
+                source_property_id,
+                status=404,
+                code="CONVERSATION_NOT_FOUND",
+            )
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "code": "CONVERSATION_NOT_FOUND",
+                    "message": "This chat session has expired. Start a new conversation and submit the booking again.",
+                },
+            )
+        conversation = Conversation(id=payload.conversation_id, channel="live_chat")
+        db.add(conversation)
+        db.flush()
+        _log_site_visit_booking(
+            logging.WARNING,
+            "recovered",
+            stage,
+            payload.property_source,
+            source_property_id,
+            code="MISSING_LOCAL_CONVERSATION",
+        )
+
+    stage = "enquiry_lookup"
     enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == payload.conversation_id))
     if enquiry is None:
-        raise HTTPException(status_code=404, detail="Conversation enquiry not found.")
+        enquiry = Enquiry(conversation_id=payload.conversation_id)
+        db.add(enquiry)
+        db.flush()
+        _log_site_visit_booking(
+            logging.WARNING,
+            "recovered",
+            stage,
+            payload.property_source,
+            source_property_id,
+            code="MISSING_LOCAL_ENQUIRY",
+        )
+
+    stage = "conversation_state"
+    try:
+        control = get_crm_conversation_state(db, payload.conversation_id)
+    except (CRMRequestError, ValueError, TypeError) as error:
+        _log_site_visit_booking(
+            logging.ERROR,
+            "failed",
+            stage,
+            payload.property_source,
+            source_property_id,
+            status=503,
+            code="CRM_CONVERSATION_STATE_UNAVAILABLE",
+        )
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "CRM_CONVERSATION_STATE_UNAVAILABLE",
+                "message": "The property team is temporarily unavailable. Your booking details are preserved; please retry shortly.",
+            },
+        ) from error
+    if control["mode"] != "ai" or control.get("waiting_for_employee"):
+        _log_site_visit_booking(
+            logging.WARNING,
+            "failed",
+            stage,
+            payload.property_source,
+            source_property_id,
+            status=409,
+            code="CONVERSATION_WITH_TEAM",
+        )
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "CONVERSATION_WITH_TEAM",
+                "message": "This conversation is already with the property team. Please continue with them to schedule the visit.",
+            },
+        )
+
     enquiry.customer_name = payload.customer_name.strip()
     enquiry.phone = payload.phone.strip()
     enquiry.email = payload.customer_email.strip()
@@ -2646,6 +2801,7 @@ def create_chat_site_visit_booking(
     db.flush()
     queue_conversation_sync(db, conversation, enquiry, pending_messages)
     db.commit()
+    stage = "crm_conversation_sync"
     try:
         sync_control = sync_crm_conversation_now(db, payload.conversation_id)
         if sync_control["mode"] != "ai" or sync_control.get("waiting_for_employee"):
@@ -2656,14 +2812,14 @@ def create_chat_site_visit_booking(
                     "message": "This conversation is already with the property team. Please continue with them to schedule the visit.",
                 },
             )
-        if telegram_booking:
-            logger.info("Telegram booking property lookup completed.")
-        else:
-            logger.info(
-                "Booking property lookup result: property_source=%s property_id=%s",
-                payload.property_source,
-                original_property_id,
-            )
+        _log_site_visit_booking(
+            logging.INFO,
+            "completed",
+            stage,
+            payload.property_source,
+            source_property_id,
+        )
+        stage = "crm_booking_submission"
         booking = create_crm_public_booking({
             "property_id": payload.property_id if payload.property_source == "CRM" else None,
             "property_source": payload.property_source,
@@ -2681,24 +2837,27 @@ def create_chat_site_visit_booking(
         }, payload.conversation_id)
     except CRMRequestError as error:
         status = error.status if error.status and 400 <= error.status < 500 else 503
-        if telegram_booking:
-            logger.error("Telegram site-visit booking CRM request failed: HTTP %s code=%s.", error.status, error.upstream_code)
-        else:
-            logger.error(
-                "Site visit booking CRM error: HTTP %s code=%s — %s%s",
-                error.status,
-                error.upstream_code,
-                str(error),
-                f" (upstream: {error.upstream_message})" if error.upstream_message else "",
-            )
+        _log_site_visit_booking(
+            logging.ERROR,
+            "failed",
+            stage,
+            payload.property_source,
+            source_property_id,
+            status=error.status,
+            code=error.upstream_code or "CRM_REQUEST_FAILED",
+        )
         if status in {400, 422}:
             message = "I couldn't submit the visit request with those details. Your answers are still here; please review the visit time and try again."
         elif error.upstream_code == "SITE_VISIT_TIME_UNAVAILABLE":
             message = "That visit time is no longer available for this property. Choose one of the currently open alternatives or another time."
+        elif error.upstream_code == "CUSTOMER_IDENTITY_CONFLICT":
+            message = "The CRM could not safely resolve these contact details to the customer record for this chat. Please verify the phone and email or contact the property team to reconcile the records; no customer records were merged or overwritten."
+        elif error.upstream_code == "CUSTOMER_IDENTITY_AMBIGUOUS":
+            message = "These contact details match multiple CRM customers. Please contact the property team to reconcile the records; no customer records were merged or overwritten."
         elif status == 409:
             message = "The CRM could not accept this booking request because of a conflicting record or conversation state. Your answers are still here."
         elif status == 404:
-            message = "That property is no longer available for a visit. Your answers are still here."
+            message = "The CRM could not find the booking conversation or property. Refresh the listing and retry, or start a new conversation."
         else:
             message = "I'm sorry, the property team is temporarily unavailable. Your answers are still here; please try again shortly."
         raise HTTPException(

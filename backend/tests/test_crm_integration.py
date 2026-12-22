@@ -4,6 +4,7 @@ import re
 import urllib.parse
 import urllib.error
 from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
@@ -35,6 +36,7 @@ from backend.app.main import (
     _import_employee_history,
 )
 from backend.app.models import ChatMessage, Conversation, Enquiry, IntegrationOutbox, Property
+from backend.app.seed import seed_properties
 
 
 def test_telegram_visits_command_lists_upcoming_and_previous_crm_visits(monkeypatch, db):
@@ -344,6 +346,126 @@ def test_local_property_booking_uses_verified_snapshot_and_null_crm_reference(mo
         "property_source": "LOCAL_AI",
         "original_source_property_id": "CHN-001",
     }
+
+
+def test_local_property_booking_recovers_missing_conversation_and_maps_chn006(monkeypatch, db):
+    seed_properties(db)
+    conversation_id = str(uuid4())
+    starts_at = "2030-12-20T04:30:00Z"
+    captured = {}
+    monkeypatch.setattr("backend.app.main.get_crm_conversation_state", lambda *_args: {
+        "mode": "ai",
+        "waiting_for_employee": False,
+    })
+    monkeypatch.setattr("backend.app.main.queue_conversation_sync", lambda *_args: 1)
+    monkeypatch.setattr("backend.app.main.sync_crm_conversation_now", lambda *_args: {
+        "mode": "ai",
+        "waiting_for_employee": False,
+    })
+
+    def create_booking(payload, submitted_conversation_id):
+        captured.update(payload=payload, conversation_id=submitted_conversation_id)
+        return {"id": "site-visit-chn006", "startsAt": starts_at}
+
+    monkeypatch.setattr("backend.app.main.create_crm_public_booking", create_booking)
+    result = create_chat_site_visit_booking(ChatBookingCreateRequest(
+        conversation_id=conversation_id,
+        property_id=None,
+        property_source="LOCAL_AI",
+        original_source_property_id="CHN-006",
+        customer_name="Asha Kumar",
+        customer_email="asha@example.test",
+        phone="+919876543210",
+        starts_at=starts_at,
+        timezone="Asia/Kolkata",
+    ), db)
+
+    enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == conversation_id))
+    assert db.get(Conversation, conversation_id) is not None
+    assert enquiry is not None
+    assert enquiry.category == "site_visit"
+    assert captured["conversation_id"] == conversation_id
+    assert captured["payload"]["property_id"] is None
+    assert captured["payload"]["property_source"] == "LOCAL_AI"
+    assert captured["payload"]["original_source_property_id"] == "CHN-006"
+    assert captured["payload"]["property_snapshot"] == {
+        "property_id": "CHN-006",
+        "property_name": "Greenfield Enclave",
+        "location": "Tambaram, Chennai",
+        "price": 4300000,
+        "property_type": "Apartment",
+        "image_url": "https://images.unsplash.com/photo-1600607687939-ce8a6c25118c?auto=format&fit=crop&w=1000&q=85",
+        "property_source": "LOCAL_AI",
+        "original_source_property_id": "CHN-006",
+    }
+    assert result["booking"]["id"] == "site-visit-chn006"
+
+
+def test_local_property_booking_rejects_missing_property_before_crm_submission(monkeypatch, db):
+    def unexpected_booking(*_args):
+        raise AssertionError("Invalid local property must not be sent to CRM.")
+
+    monkeypatch.setattr("backend.app.main.get_crm_conversation_state", lambda *_args: {
+        "mode": "ai",
+        "waiting_for_employee": False,
+    })
+    monkeypatch.setattr("backend.app.main.create_crm_public_booking", unexpected_booking)
+    with pytest.raises(HTTPException) as error:
+        create_chat_site_visit_booking(ChatBookingCreateRequest(
+            conversation_id="integration-conversation",
+            property_id=None,
+            property_source="LOCAL_AI",
+            original_source_property_id="CHN-999",
+            customer_name="Asha Kumar",
+            customer_email="asha@example.test",
+            phone="+919876543210",
+            starts_at="2030-12-20T04:30:00Z",
+            timezone="Asia/Kolkata",
+        ), db)
+
+    assert error.value.status_code == 404
+    assert error.value.detail["code"] == "LOCAL_PROPERTY_NOT_FOUND"
+    assert "Refresh the listings" in error.value.detail["message"]
+
+
+def test_customer_identity_conflict_returns_actionable_booking_message(monkeypatch, db):
+    from backend.app.crm_integration import CRMRequestError
+
+    monkeypatch.setattr("backend.app.main.get_crm_conversation_state", lambda *_args: {
+        "mode": "ai",
+        "waiting_for_employee": False,
+    })
+    monkeypatch.setattr("backend.app.main.queue_conversation_sync", lambda *_args: 1)
+    monkeypatch.setattr("backend.app.main.sync_crm_conversation_now", lambda *_args: {
+        "mode": "ai",
+        "waiting_for_employee": False,
+    })
+    monkeypatch.setattr(
+        "backend.app.main.create_crm_public_booking",
+        lambda *_args: (_ for _ in ()).throw(CRMRequestError(
+            "CRM returned HTTP 409.",
+            409,
+            upstream_message="The booking contact details conflict with another CRM customer.",
+            upstream_code="CUSTOMER_IDENTITY_CONFLICT",
+        )),
+    )
+    with pytest.raises(HTTPException) as error:
+        create_chat_site_visit_booking(ChatBookingCreateRequest(
+            conversation_id="integration-conversation",
+            property_id="crm-property-id",
+            property_source="CRM",
+            original_source_property_id="crm-property-id",
+            customer_name="Asha Kumar",
+            customer_email="asha@example.test",
+            phone="+919876543210",
+            starts_at="2030-12-20T04:30:00Z",
+            timezone="Asia/Kolkata",
+        ), db)
+
+    assert error.value.status_code == 409
+    assert error.value.detail["code"] == "CUSTOMER_IDENTITY_CONFLICT"
+    assert "verify the phone and email" in error.value.detail["message"]
+    assert "no customer records were merged" in error.value.detail["message"]
 
 
 def test_chat_booking_returns_a_specific_slot_conflict_code(monkeypatch, db):

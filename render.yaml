@@ -12,6 +12,8 @@ services:
       mountPath: /var/data
       sizeGB: 1
     envVars:
+      - key: NODE_ENV
+        value: production
       - key: PYTHON_VERSION
         value: 3.12.8
       - key: DATABASE_URL
@@ -19,7 +21,7 @@ services:
       - key: HAVEN_ENABLE_DEMO_LISTINGS
         value: "true"
       - key: CRM_API_URL
-        sync: false
+        value: https://crm-ff4m.onrender.com
       - key: CRM_INTEGRATION_TOKEN
         sync: false
       - key: GEMINI_API_KEY
