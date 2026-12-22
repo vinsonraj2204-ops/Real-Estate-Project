@@ -464,7 +464,46 @@ def test_customer_identity_conflict_returns_actionable_booking_message(monkeypat
 
     assert error.value.status_code == 409
     assert error.value.detail["code"] == "CUSTOMER_IDENTITY_CONFLICT"
-    assert "verify the phone and email" in error.value.detail["message"]
+    assert "phone and email match different CRM customer records" in error.value.detail["message"]
+    assert "no customer records were merged" in error.value.detail["message"]
+
+
+def test_booking_customer_link_conflict_returns_actionable_message(monkeypatch, db):
+    from backend.app.crm_integration import CRMRequestError
+
+    monkeypatch.setattr("backend.app.main.get_crm_conversation_state", lambda *_args: {
+        "mode": "ai",
+        "waiting_for_employee": False,
+    })
+    monkeypatch.setattr("backend.app.main.queue_conversation_sync", lambda *_args: 1)
+    monkeypatch.setattr("backend.app.main.sync_crm_conversation_now", lambda *_args: {
+        "mode": "ai",
+        "waiting_for_employee": False,
+    })
+    monkeypatch.setattr(
+        "backend.app.main.create_crm_public_booking",
+        lambda *_args: (_ for _ in ()).throw(CRMRequestError(
+            "CRM returned HTTP 409.",
+            409,
+            upstream_code="BOOKING_CUSTOMER_LINK_CONFLICT",
+        )),
+    )
+    with pytest.raises(HTTPException) as error:
+        create_chat_site_visit_booking(ChatBookingCreateRequest(
+            conversation_id="integration-conversation",
+            property_id="crm-property-id",
+            property_source="CRM",
+            original_source_property_id="crm-property-id",
+            customer_name="Asha Kumar",
+            customer_email="asha@example.test",
+            phone="+919876543210",
+            starts_at="2030-12-20T04:30:00Z",
+            timezone="Asia/Kolkata",
+        ), db)
+
+    assert error.value.status_code == 409
+    assert error.value.detail["code"] == "BOOKING_CUSTOMER_LINK_CONFLICT"
+    assert "do not match the CRM customer linked to this chat" in error.value.detail["message"]
     assert "no customer records were merged" in error.value.detail["message"]
 
 

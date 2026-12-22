@@ -2851,7 +2851,9 @@ def create_chat_site_visit_booking(
         elif error.upstream_code == "SITE_VISIT_TIME_UNAVAILABLE":
             message = "That visit time is no longer available for this property. Choose one of the currently open alternatives or another time."
         elif error.upstream_code == "CUSTOMER_IDENTITY_CONFLICT":
-            message = "The CRM could not safely resolve these contact details to the customer record for this chat. Please verify the phone and email or contact the property team to reconcile the records; no customer records were merged or overwritten."
+            message = "The phone and email match different CRM customer records. Please verify both details or contact the property team to reconcile them; no customer records were merged or overwritten."
+        elif error.upstream_code == "BOOKING_CUSTOMER_LINK_CONFLICT":
+            message = "These details do not match the CRM customer linked to this chat. Please verify the details or contact the property team to reconcile the chat record; no customer records were merged or overwritten."
         elif error.upstream_code == "CUSTOMER_IDENTITY_AMBIGUOUS":
             message = "These contact details match multiple CRM customers. Please contact the property team to reconcile the records; no customer records were merged or overwritten."
         elif status == 409:
