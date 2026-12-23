@@ -116,6 +116,8 @@ def _upgrade_existing_schema(database_engine: Engine) -> None:
                 "channel": "VARCHAR(20) NOT NULL DEFAULT 'web'",
                 "sender_name": "VARCHAR(100)",
                 "external_id": "VARCHAR(200)",
+                "properties": "JSON",
+                "show_site_visit_action": "BOOLEAN NOT NULL DEFAULT FALSE",
                 "telegram_reply_markup": "JSON",
             }
             for column_name, column_definition in additive_message_columns.items():
@@ -179,6 +181,7 @@ LEAD_STATUSES = {"New", "Contacted", "Qualified", "Site Visit Scheduled", "Conve
 
 class ChatRequest(BaseModel):
     conversation_id: str | None = None
+    message_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,120}$")
     message: str = Field(min_length=1, max_length=4000)
     customer_session_token: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{43}$")
     customer_timezone: str = Field(default="Asia/Kolkata", min_length=1, max_length=80)
@@ -224,6 +227,15 @@ class BookingTranscriptMessage(BaseModel):
     content: str = Field(min_length=1, max_length=4000)
 
 
+class BookingDraftAnswers(BaseModel):
+    name: str = Field(default="", max_length=160)
+    phone: str = Field(default="", max_length=24)
+    email: str = Field(default="", max_length=254)
+    date: str = Field(default="", max_length=40)
+    time: str = Field(default="", max_length=40)
+    meeting_location: str = Field(default="", max_length=1000)
+
+
 class BookingPropertySnapshot(BaseModel):
     property_id: str = Field(min_length=1, max_length=100)
     property_name: str = Field(min_length=1, max_length=180)
@@ -233,6 +245,19 @@ class BookingPropertySnapshot(BaseModel):
     image_url: str | None = Field(default=None, max_length=1000)
     property_source: Literal["LOCAL_AI", "CRM"]
     original_source_property_id: str = Field(min_length=1, max_length=100)
+
+
+class ChatBookingDraft(BaseModel):
+    status: Literal["collecting", "summary", "editing", "confirming"]
+    step: Literal["name", "phone", "email", "date", "time", "meeting_location", "summary"]
+    property: BookingPropertySnapshot
+    answers: BookingDraftAnswers
+    availability_status: Literal["Verified Available", "Not Yet Verified"]
+    transcript: list[BookingTranscriptMessage] = Field(default_factory=list, max_length=100)
+
+
+class ChatBookingDraftRequest(BaseModel):
+    draft: ChatBookingDraft | None
 
 
 class ChatBookingCreateRequest(BaseModel):
@@ -260,6 +285,38 @@ def _chat_customer_context(enquiry: Enquiry) -> dict[str, str | None]:
         "phone": enquiry.phone or requirements.get("phone"),
         "email": enquiry.email or requirements.get("email"),
     }
+
+
+def _web_chat_external_id(message_id: str | None, kind: str) -> str | None:
+    return f"web:{message_id}:{kind}" if message_id else None
+
+
+def _serialize_chat_message(message: ChatMessage) -> dict[str, Any]:
+    return {
+        "id": message.id,
+        "external_id": message.external_id,
+        "sequence": message.id,
+        "role": "assistant" if message.role == "model" else message.role,
+        "content": message.content,
+        "timestamp": message.created_at,
+        "properties": message.properties or [],
+        "show_site_visit_action": bool(message.show_site_visit_action),
+    }
+
+
+def _serialize_chat_turn(
+    opening_messages: list[ChatMessage],
+    user_message: ChatMessage,
+    assistant_messages: list[ChatMessage],
+) -> list[dict[str, Any]]:
+    return [
+        _serialize_chat_message(message)
+        for message in [*opening_messages, user_message, *assistant_messages]
+    ]
+
+
+def _booking_transcript_external_id(conversation_id: str, index: int) -> str:
+    return f"booking:{conversation_id}:transcript:{index}"
 
 
 class ChatBookingHumanRequest(BaseModel):
@@ -2202,7 +2259,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
     conversation_id = payload.conversation_id or str(uuid4())
     conversation = db.get(Conversation, conversation_id)
     if conversation is None:
-        if payload.conversation_id:
+        if payload.conversation_id and not payload.message_id:
             raise HTTPException(status_code=404, detail="Conversation not found.")
         conversation = Conversation(id=conversation_id)
         db.add(conversation)
@@ -2219,30 +2276,94 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
         conversation.customer_session_token_hash = hashlib.sha256(
             issued_session_token.encode("utf-8")
         ).hexdigest()
+
+    user_external_id = _web_chat_external_id(payload.message_id, "user")
+    existing_user_message = (
+        db.scalar(select(ChatMessage).where(ChatMessage.external_id == user_external_id))
+        if user_external_id
+        else None
+    )
+    if existing_user_message:
+        if (
+            existing_user_message.conversation_id != conversation_id
+            or existing_user_message.content != payload.message.strip()
+        ):
+            raise HTTPException(status_code=409, detail="This message retry does not match the saved conversation.")
+        saved_replies = db.scalars(
+            select(ChatMessage)
+            .where(ChatMessage.external_id.in_([
+                _web_chat_external_id(payload.message_id, "assistant"),
+                _web_chat_external_id(payload.message_id, "followup"),
+            ]))
+            .order_by(ChatMessage.id)
+        ).all()
+        primary_reply = next(
+            (
+                item for item in saved_replies
+                if item.external_id == _web_chat_external_id(payload.message_id, "assistant")
+            ),
+            None,
+        )
+        followup_reply = next(
+            (
+                item for item in saved_replies
+                if item.external_id == _web_chat_external_id(payload.message_id, "followup")
+            ),
+            None,
+        )
+        if primary_reply or followup_reply:
+            assistant_messages = [_serialize_chat_message(item) for item in saved_replies]
+            requirements = (conversation.enquiry.requirements or {}) if conversation.enquiry else {}
+            flow = requirements.get("sales_assistant") or {}
+            return {
+                "conversation_id": conversation_id,
+                "message": primary_reply.content if primary_reply else "",
+                "properties": primary_reply.properties or [] if primary_reply else [],
+                **({"followup_message": followup_reply.content} if followup_reply else {}),
+                "messages": _serialize_chat_turn([], existing_user_message, saved_replies),
+                "assistant_messages": assistant_messages,
+                "allow_site_visit_action": bool(primary_reply and primary_reply.show_site_visit_action),
+                "demo_data": bool(primary_reply and primary_reply.properties)
+                and all(item.get("demo_data") is True for item in primary_reply.properties),
+                "response_role": primary_reply.role if primary_reply else "assistant",
+                "suppress_response": primary_reply is None,
+                "customer_context": _chat_customer_context(conversation.enquiry)
+                if conversation.enquiry else {},
+                "control": "human" if primary_reply and primary_reply.role == "employee" else "ai",
+                **({"crm_sync_status": flow.get("crm_sync_status")} if flow.get("crm_sync_status") else {}),
+                **({"customer_session_token": issued_session_token} if issued_session_token else {}),
+            }
+
     has_prior_messages = db.scalar(
         select(ChatMessage.id)
         .where(ChatMessage.conversation_id == conversation_id)
         .limit(1)
     ) is not None
+    opening_external_id = f"web:{conversation_id}:greeting" if payload.message_id else None
     opening_messages = []
-    if not has_prior_messages and payload.greeting_shown:
+    if not existing_user_message and not has_prior_messages and payload.greeting_shown:
         opening_greeting = ChatMessage(
             conversation_id=conversation_id,
             role="model",
             content="Hi, I am from HAVEN Real Estate. How can I help you today?",
+            external_id=opening_external_id,
             channel=conversation.channel or "live_chat",
             created_at=datetime.now(timezone.utc).replace(tzinfo=None),
         )
         db.add(opening_greeting)
         opening_messages.append(opening_greeting)
-    user_message = ChatMessage(
-        conversation_id=conversation_id,
-        role="user",
-        content=payload.message.strip(),
-        channel=conversation.channel or "live_chat",
-        created_at=datetime.now(timezone.utc).replace(tzinfo=None),
-    )
-    db.add(user_message)
+    if existing_user_message:
+        user_message = existing_user_message
+    else:
+        user_message = ChatMessage(
+            conversation_id=conversation_id,
+            role="user",
+            content=payload.message.strip(),
+            external_id=user_external_id,
+            channel=conversation.channel or "live_chat",
+            created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        )
+        db.add(user_message)
     if conversation.enquiry is None:
         enquiry = Enquiry(conversation_id=conversation_id)
         db.add(enquiry)
@@ -2251,7 +2372,8 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
         enquiry = conversation.enquiry
     conversation.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
     db.flush()
-    queue_conversation_sync(db, conversation, enquiry, [*opening_messages, user_message])
+    if not existing_user_message:
+        queue_conversation_sync(db, conversation, enquiry, [*opening_messages, user_message])
     db.commit()
     control_state = get_crm_conversation_state(db, conversation_id)
     if control_state["mode"] == "human":
@@ -2260,6 +2382,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
             conversation_id=conversation_id,
             role="model",
             content=answer,
+            external_id=_web_chat_external_id(payload.message_id, "assistant"),
             channel=conversation.channel or "live_chat",
             created_at=datetime.now(timezone.utc).replace(tzinfo=None),
         )
@@ -2271,16 +2394,32 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
             "conversation_id": conversation_id,
             "message": answer,
             "properties": [],
+            "messages": _serialize_chat_turn(opening_messages, user_message, [status_message]),
+            "assistant_messages": [_serialize_chat_message(status_message)],
             "demo_data": False,
             "control": "human",
             **({"customer_session_token": issued_session_token} if issued_session_token else {}),
         }
     if control_state.get("waiting_for_employee"):
         answer = "Your request is with our property team. A team member will reply here shortly."
+        status_message = ChatMessage(
+            conversation_id=conversation_id,
+            role="model",
+            content=answer,
+            external_id=_web_chat_external_id(payload.message_id, "assistant"),
+            channel=conversation.channel or "live_chat",
+            created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        )
+        db.add(status_message)
+        db.flush()
+        queue_conversation_sync(db, conversation, enquiry, [status_message])
+        db.commit()
         return {
             "conversation_id": conversation_id,
             "message": answer,
             "properties": [],
+            "messages": _serialize_chat_turn(opening_messages, user_message, [status_message]),
+            "assistant_messages": [_serialize_chat_message(status_message)],
             "demo_data": False,
             "control": "waiting",
             **({"customer_session_token": issued_session_token} if issued_session_token else {}),
@@ -2295,6 +2434,8 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                 "conversation_id": conversation_id,
                 "message": "",
                 "properties": [],
+                "messages": _serialize_chat_turn(opening_messages, user_message, []),
+                "assistant_messages": [],
                 "demo_data": False,
                 "control": "ai",
                 "response_role": "assistant",
@@ -2307,6 +2448,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
             conversation_id=conversation_id,
             role="model",
             content=answer,
+            external_id=_web_chat_external_id(payload.message_id, "assistant"),
             channel=conversation.channel or "live_chat",
             created_at=datetime.now(timezone.utc).replace(tzinfo=None),
         )
@@ -2319,6 +2461,8 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
             "conversation_id": conversation_id,
             "message": answer,
             "properties": [],
+            "messages": _serialize_chat_turn(opening_messages, user_message, [assistant_message]),
+            "assistant_messages": [_serialize_chat_message(assistant_message)],
             "demo_data": False,
             "control": "ai",
             "response_role": "assistant",
@@ -2416,8 +2560,8 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                     )
                 elif callback_requested:
                     sales_turn.message = (
-                        f"Thank you, {customer_name}. It was nice connecting with you! "
-                        "My colleague will contact you at your preferred time. Have a great day!"
+                        "Good to know, sir! My colleague will be connecting with you at your "
+                        "preferred time. Have a good day! Do you want to know anything else, sir?"
                     )
                 else:
                     sales_turn.message = (
@@ -2427,10 +2571,17 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
 
         assistant_messages = []
         if not sales_turn.suppress_response:
+            allow_site_visit_action = bool(
+                ((enquiry.requirements or {}).get("site_visit_workflow") or {}).get("status")
+                in {"SEARCHING", "PROPERTY_SELECTED"}
+            )
             assistant_message = ChatMessage(
                 conversation_id=conversation_id,
                 role="model",
                 content=sales_turn.message,
+                external_id=_web_chat_external_id(payload.message_id, "assistant"),
+                properties=sales_turn.properties,
+                show_site_visit_action=allow_site_visit_action,
                 channel=conversation.channel or "live_chat",
                 created_at=datetime.now(timezone.utc).replace(tzinfo=None),
             )
@@ -2441,6 +2592,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                 conversation_id=conversation_id,
                 role="model",
                 content=sales_turn.followup_message,
+                external_id=_web_chat_external_id(payload.message_id, "followup"),
                 channel=conversation.channel or "live_chat",
                 created_at=datetime.now(timezone.utc).replace(tzinfo=None),
             )
@@ -2456,6 +2608,11 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
             "message": sales_turn.message,
             "properties": sales_turn.properties,
             **({"followup_message": sales_turn.followup_message} if sales_turn.followup_message else {}),
+            "messages": _serialize_chat_turn(opening_messages, user_message, assistant_messages),
+            "assistant_messages": [
+                _serialize_chat_message(item)
+                for item in assistant_messages
+            ],
             "allow_site_visit_action": bool(
                 ((enquiry.requirements or {}).get("site_visit_workflow") or {}).get("status")
                 in {"SEARCHING", "PROPERTY_SELECTED"}
@@ -2502,10 +2659,19 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
             "Estimated waiting time: 02:00"
         )
         properties = []
+    properties = [
+        item
+        for item in properties
+        if item.get("demo_data") is not True
+        and item.get("source") != "haven_demo"
+        and (item.get("source") == "crm" or item.get("property_source") == "CRM")
+    ]
     assistant_message = ChatMessage(
         conversation_id=conversation_id,
         role="model",
         content=answer,
+        external_id=_web_chat_external_id(payload.message_id, "assistant"),
+        properties=properties,
         channel=conversation.channel or "live_chat",
         created_at=datetime.now(timezone.utc).replace(tzinfo=None),
     )
@@ -2519,10 +2685,114 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
         "conversation_id": conversation_id,
         "message": answer,
         "properties": properties,
+        "messages": _serialize_chat_turn(opening_messages, user_message, [assistant_message]),
+        "assistant_messages": [_serialize_chat_message(assistant_message)],
         "demo_data": bool(properties) and all(item.get("demo_data", True) for item in properties),
         "control": "human" if human_handoff else "waiting" if latest_control.get("waiting_for_employee") else "ai",
         "customer_context": _chat_customer_context(enquiry),
         **({"customer_session_token": issued_session_token} if issued_session_token else {}),
+    }
+
+
+@app.get("/api/chat/{conversation_id}/history")
+def customer_chat_history(
+    conversation_id: str,
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    conversation = _require_customer_chat_conversation(conversation_id, authorization, db)
+    messages = db.scalars(
+        select(ChatMessage)
+        .where(ChatMessage.conversation_id == conversation_id)
+        .order_by(ChatMessage.id)
+    ).all()
+    requirements = conversation.enquiry.requirements if conversation.enquiry else {}
+    return {
+        "conversation_id": conversation_id,
+        "messages": [_serialize_chat_message(message) for message in messages],
+        "customer_context": _chat_customer_context(conversation.enquiry)
+        if conversation.enquiry else {},
+        "requirements": requirements,
+        "booking_draft": requirements.get("booking_draft"),
+    }
+
+
+def _require_customer_chat_conversation(
+    conversation_id: str,
+    authorization: str | None,
+    db: Session,
+) -> Conversation:
+    scheme, separator, token = (authorization or "").partition(" ")
+    if (
+        scheme.lower() != "bearer"
+        or not separator
+        or CUSTOMER_SESSION_TOKEN_PATTERN.fullmatch(token) is None
+    ):
+        raise HTTPException(status_code=401, detail="A valid customer chat session is required.")
+
+    conversation = db.get(Conversation, conversation_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    candidate_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    if (
+        not conversation.customer_session_token_hash
+        or not hmac.compare_digest(candidate_hash, conversation.customer_session_token_hash)
+    ):
+        raise HTTPException(status_code=401, detail="The customer chat session is invalid.")
+    return conversation
+
+
+@app.put("/api/chat/{conversation_id}/booking-draft")
+def save_customer_booking_draft(
+    conversation_id: str,
+    payload: ChatBookingDraftRequest,
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    conversation = _require_customer_chat_conversation(conversation_id, authorization, db)
+    enquiry = conversation.enquiry
+    if enquiry is None:
+        raise HTTPException(status_code=404, detail="Conversation enquiry not found.")
+
+    requirements = dict(enquiry.requirements or {})
+    if payload.draft is None:
+        requirements.pop("booking_draft", None)
+    else:
+        draft = payload.draft
+        requirements["booking_draft"] = draft.model_dump(mode="json")
+        existing_ids = [
+            _booking_transcript_external_id(conversation_id, index)
+            for index in range(len(draft.transcript))
+        ]
+        existing_messages = {
+            message.external_id: message
+            for message in db.scalars(
+                select(ChatMessage).where(ChatMessage.external_id.in_(existing_ids))
+            ).all()
+        } if existing_ids else {}
+        for index, transcript_message in enumerate(draft.transcript):
+            external_id = _booking_transcript_external_id(conversation_id, index)
+            message = existing_messages.get(external_id)
+            if message is None:
+                message = ChatMessage(
+                    conversation_id=conversation_id,
+                    external_id=external_id,
+                    role="user" if transcript_message.role == "user" else "model",
+                    content=transcript_message.content.strip(),
+                    created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+                )
+                db.add(message)
+            else:
+                message.role = "user" if transcript_message.role == "user" else "model"
+                message.content = transcript_message.content.strip()
+
+    enquiry.requirements = requirements
+    conversation.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    db.flush()
+    db.commit()
+    return {
+        "conversation_id": conversation_id,
+        "booking_draft": requirements.get("booking_draft"),
     }
 
 
@@ -3020,14 +3290,31 @@ def create_chat_site_visit_booking(
         },
     }
     pending_messages = []
-    for transcript_message in payload.transcript:
-        message = ChatMessage(
-            conversation_id=payload.conversation_id,
-            role="user" if transcript_message.role == "user" else "model",
-            content=transcript_message.content.strip(),
-            created_at=datetime.now(timezone.utc).replace(tzinfo=None),
-        )
-        db.add(message)
+    transcript_ids = [
+        _booking_transcript_external_id(payload.conversation_id, index)
+        for index in range(len(payload.transcript))
+    ]
+    existing_transcript_messages = {
+        message.external_id: message
+        for message in db.scalars(
+            select(ChatMessage).where(ChatMessage.external_id.in_(transcript_ids))
+        ).all()
+    } if transcript_ids else {}
+    for index, transcript_message in enumerate(payload.transcript):
+        external_id = _booking_transcript_external_id(payload.conversation_id, index)
+        message = existing_transcript_messages.get(external_id)
+        if message is None:
+            message = ChatMessage(
+                conversation_id=payload.conversation_id,
+                external_id=external_id,
+                role="user" if transcript_message.role == "user" else "model",
+                content=transcript_message.content.strip(),
+                created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            )
+            db.add(message)
+        else:
+            message.role = "user" if transcript_message.role == "user" else "model"
+            message.content = transcript_message.content.strip()
         pending_messages.append(message)
     if not pending_messages:
         pending_messages.append(ChatMessage(
@@ -3205,6 +3492,7 @@ def create_chat_site_visit_booking(
             "I can help you with pricing, amenities, floor plans, nearby facilities and other property details."
         )
     saved_requirements = dict(enquiry.requirements or {})
+    saved_requirements.pop("booking_draft", None)
     site_visit_workflow = dict(saved_requirements.get("site_visit_workflow") or {})
     site_visit_workflow.update(
         status="BOOKED",

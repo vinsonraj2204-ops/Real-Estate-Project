@@ -16,6 +16,8 @@ from backend.app.database import Base
 from backend.app.main import (
     ChannelInboundRequest,
     ChatBookingCreateRequest,
+    ChatBookingDraft,
+    ChatBookingDraftRequest,
     ChatBookingHumanRequest,
     ChatRequest,
     _upgrade_existing_schema,
@@ -24,6 +26,7 @@ from backend.app.main import (
     _telegram_property_images,
     chat,
     create_chat_site_visit_booking,
+    customer_chat_history,
     get_chat_telegram_booking_bot,
     database_properties,
     database_property_detail,
@@ -34,6 +37,7 @@ from backend.app.main import (
     property_details,
     get_chat_site_visit_booking_availability,
     request_chat_site_visit_human_assistance,
+    save_customer_booking_draft,
     _import_employee_history,
 )
 from backend.app.models import ChatMessage, Conversation, Enquiry, IntegrationOutbox, Property
@@ -1210,6 +1214,146 @@ def test_sales_followup_is_a_separate_persisted_assistant_turn(monkeypatch, db):
     ]
 
 
+def test_chat_send_retry_reuses_saved_user_and_property_card_messages(monkeypatch, db):
+    from backend.app import main
+
+    conversation = db.get(Conversation, "integration-conversation")
+    property_card = {
+        "property_id": "crm-porur-1",
+        "property_ref": "crm:crm-porur-1",
+        "source": "crm",
+        "property_source": "CRM",
+        "demo_data": False,
+        "name": "Porur Heights",
+    }
+    monkeypatch.setattr(main, "queue_conversation_sync", lambda *_args: 1)
+    monkeypatch.setattr(
+        main,
+        "get_crm_conversation_state",
+        lambda *_args: {"mode": "ai", "version": 1, "waiting_for_employee": False},
+    )
+    monkeypatch.setattr(main, "advance_sales_conversation", lambda *_args: None)
+    monkeypatch.setattr(main, "generate_response", lambda *_args: ("A CRM listing.", [property_card]))
+    payload = ChatRequest(
+        conversation_id=conversation.id,
+        message_id="retryable-message-1",
+        message="Show me a Porur property.",
+        customer_session_token="A" * 43,
+    )
+
+    first = chat(payload, db)
+    retry = chat(payload, db)
+    user_messages = db.scalars(
+        select(ChatMessage).where(
+            ChatMessage.conversation_id == conversation.id,
+            ChatMessage.external_id == "web:retryable-message-1:user",
+        )
+    ).all()
+    assistant_messages = db.scalars(
+        select(ChatMessage).where(
+            ChatMessage.conversation_id == conversation.id,
+            ChatMessage.external_id == "web:retryable-message-1:assistant",
+        )
+    ).all()
+
+    assert len(user_messages) == 1
+    assert len(assistant_messages) == 1
+    assert assistant_messages[0].properties == [property_card]
+    assert assistant_messages[0].show_site_visit_action is False
+    assert first["messages"] == retry["messages"]
+    assert retry["properties"] == [property_card]
+    assert retry["messages"][-1]["show_site_visit_action"] is False
+
+
+def test_customer_history_returns_all_messages_in_database_order(db):
+    from backend.app.main import customer_chat_history
+
+    conversation_id = "history-test-conversation"
+    token = "B" * 43
+    conversation = Conversation(
+        id=conversation_id,
+        customer_session_token_hash=hashlib.sha256(token.encode("utf-8")).hexdigest(),
+    )
+    messages = [
+        ChatMessage(
+            conversation_id=conversation_id,
+            role="user" if index % 2 == 0 else "model",
+            content=f"Exchange message {index}",
+            external_id=f"history:{index}",
+            properties=[{"property_id": "crm-porur-1"}] if index == 3 else [],
+            created_at=datetime(2026, 12, 23, 8, 0, index),
+        )
+        for index in range(31)
+    ]
+    db.add(conversation)
+    db.add_all(messages)
+    db.commit()
+
+    result = customer_chat_history(conversation_id, f"Bearer {token}", db)
+
+    assert len(result["messages"]) == 31
+    assert [item["content"] for item in result["messages"]] == [
+        f"Exchange message {index}" for index in range(31)
+    ]
+    assert result["messages"][3]["properties"] == [{"property_id": "crm-porur-1"}]
+
+
+def test_booking_draft_and_transcript_persist_idempotently_and_restore_from_history(db):
+    conversation_id = "booking-draft-conversation"
+    token = "C" * 43
+    conversation = Conversation(
+        id=conversation_id,
+        customer_session_token_hash=hashlib.sha256(token.encode("utf-8")).hexdigest(),
+    )
+    enquiry = Enquiry(conversation_id=conversation_id, requirements={})
+    db.add_all([conversation, enquiry])
+    db.commit()
+    draft = ChatBookingDraft(
+        status="collecting",
+        step="email",
+        property={
+            "property_id": "crm-property-1",
+            "property_name": "Porur Heights",
+            "location": "Porur, Chennai",
+            "price": 7500000,
+            "property_type": "Apartment",
+            "image_url": "https://example.com/property.jpg",
+            "property_source": "CRM",
+            "original_source_property_id": "crm-property-1",
+        },
+        answers={"name": "Josh", "phone": "9876543210"},
+        availability_status="Not Yet Verified",
+        transcript=[
+            {"role": "assistant", "content": "Which email address should we use?"},
+            {"role": "user", "content": "josh@example.com"},
+        ],
+    )
+    request = ChatBookingDraftRequest(draft=draft)
+
+    save_customer_booking_draft(conversation_id, request, f"Bearer {token}", db)
+    save_customer_booking_draft(conversation_id, request, f"Bearer {token}", db)
+    history = customer_chat_history(conversation_id, f"Bearer {token}", db)
+
+    booking_messages = [
+        message for message in history["messages"]
+        if message["external_id"].startswith(f"booking:{conversation_id}:transcript:")
+    ]
+    assert history["booking_draft"]["step"] == "email"
+    assert len(booking_messages) == 2
+    assert [message["content"] for message in booking_messages] == [
+        "Which email address should we use?",
+        "josh@example.com",
+    ]
+
+    save_customer_booking_draft(
+        conversation_id,
+        ChatBookingDraftRequest(draft=None),
+        f"Bearer {token}",
+        db,
+    )
+    assert customer_chat_history(conversation_id, f"Bearer {token}", db)["booking_draft"] is None
+
+
 @pytest.mark.parametrize("crm_available", [True, False])
 def test_callback_confirmation_depends_on_existing_crm_sync_result(monkeypatch, db, crm_available):
     from backend.app import main
@@ -1270,8 +1414,8 @@ def test_callback_confirmation_depends_on_existing_crm_sync_result(monkeypatch, 
     assert handoff_calls == []
     if crm_available:
         assert result["message"] == (
-            "Thank you, Josh. It was nice connecting with you! My colleague will contact you "
-            "at your preferred time. Have a great day!"
+            "Good to know, sir! My colleague will be connecting with you at your preferred time. "
+            "Have a good day! Do you want to know anything else, sir?"
         )
         assert result["crm_sync_status"] == "saved"
         assert result["control"] == "ai"
@@ -2110,11 +2254,42 @@ def test_crm_request_retains_safe_public_validation_message(monkeypatch):
 @pytest.mark.parametrize("email_status", ["Submitted", "Not configured", "Failed"])
 def test_chat_booking_syncs_customer_transcript_before_creating_booking(monkeypatch, db, email_status):
     conversation_id = "integration-conversation"
+    session_token = "D" * 43
     transcript = [
         {"role": "assistant", "content": "What is your full name?"},
         {"role": "user", "content": "Asha Kumar"},
         {"role": "assistant", "content": "What date would you prefer?"},
     ]
+    conversation = db.get(Conversation, conversation_id)
+    conversation.customer_session_token_hash = hashlib.sha256(
+        session_token.encode("utf-8")
+    ).hexdigest()
+    save_customer_booking_draft(
+        conversation_id,
+        ChatBookingDraftRequest(draft=ChatBookingDraft(
+            status="collecting",
+            step="date",
+            property={
+                "property_id": "property-1",
+                "property_name": "Porur Home",
+                "location": "Porur, Chennai",
+                "price": 7500000,
+                "property_type": "Apartment",
+                "property_source": "CRM",
+                "original_source_property_id": "property-1",
+            },
+            answers={
+                "name": "Asha Kumar",
+                "phone": "+919876543210",
+                "email": "asha@example.com",
+                "meeting_location": "Porur property location",
+            },
+            availability_status="Not Yet Verified",
+            transcript=transcript,
+        )),
+        f"Bearer {session_token}",
+        db,
+    )
     monkeypatch.setattr(
         "backend.app.main.get_crm_conversation_state",
         lambda *args: {"mode": "ai", "version": 1, "waiting_for_employee": False},
@@ -2171,9 +2346,14 @@ def test_chat_booking_syncs_customer_transcript_before_creating_booking(monkeypa
     assert captured["meeting_location"] == "Porur property location"
     assert captured["status"] == "Pending Confirmation"
     assert [message.content for message in messages[-4:-1]] == [item["content"] for item in transcript]
+    assert len([
+        message for message in messages
+        if message.external_id and message.external_id.startswith(f"booking:{conversation_id}:transcript:")
+    ]) == len(transcript)
     assert enquiry.customer_name == "Asha Kumar"
     assert enquiry.lead_status == "Site Visit Scheduled"
     assert enquiry.requirements["site_visit"]["status"] == "Pending Confirmation"
+    assert "booking_draft" not in enquiry.requirements
     assert enquiry.requirements["site_visit"]["meeting_location"] == "Porur property location"
     assert result["booking"]["emailCommunication"]["status"] == email_status
     email_message = (
@@ -2297,6 +2477,9 @@ def test_existing_sqlite_schema_gets_additive_integration_columns():
         "consent_source",
         "consent_notice_version",
     }.intersection(conversation_columns)
+    assert {
+        "properties", "show_site_visit_action",
+    }.issubset(message_columns)
     assert not {"provider_message_id", "delivery_status"}.intersection(message_columns)
     assert not inspect(engine).has_table("sms_inbound_events")
     assert legacy_channel == "legacy"

@@ -11,6 +11,12 @@ import {
   parseVisitTime,
 } from "./bookingDateTime.js";
 import {
+  createChatMessageId,
+  createCustomerSessionToken,
+  mergeChatMessages,
+  normalizeChatMessages,
+} from "./chatHistory.js";
+import {
   ArrowDown, ArrowDownLeft, ArrowUpRight, BadgeIndianRupee, BedDouble, Building2,
   CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Clock3,
   Copy, Eye, Home, LayoutDashboard, LoaderCircle, LockKeyhole, MapPin,
@@ -141,16 +147,6 @@ function chatStateValue(name, initialValue) {
   return state && state[name] !== undefined ? state[name] : initialValue;
 }
 
-let nextChatMessageId = 0;
-
-function normalizeChatMessages(items) {
-  return items.map((item) => ({
-    ...item,
-    id: item.id || item.external_id || `haven-message-${Date.now()}-${nextChatMessageId++}`,
-    timestamp: item.timestamp || item.occurred_at || item.created_at || new Date().toISOString(),
-  }));
-}
-
 function chatMessageSender(item) {
   const sender = String(item.sender ?? item.direction ?? item.role ?? "").toLowerCase();
   if (["employee", "agent", "staff", "outbound", "sent", "own", "self"].includes(sender)) return "employee";
@@ -234,6 +230,71 @@ function listingLocation(property) {
   return city && !location.toLowerCase().includes(city.toLowerCase())
     ? `${location}, ${city}`
     : location;
+}
+
+function serializeBookingDraft(bookingFlow) {
+  if (!bookingFlow || bookingFlow.status === "confirmed") return null;
+  const property = bookingFlow.property;
+  const propertySource = property?.property_source
+    || (property?.demo_data === true || property?.source === "haven_demo" ? "LOCAL_AI" : "CRM");
+  const propertyId = property?.original_source_property_id || property?.property_id || property?.id;
+  const price = Number(property?.price);
+  const propertyType = property?.property_type || property?.type;
+  const location = property && (property.location || property.locality || property.full_address);
+  if (!property || !propertyId || !property.name || !propertyType || !location || !Number.isFinite(price)) return null;
+
+  return {
+    status: bookingFlow.status === "confirming" ? "summary" : bookingFlow.status,
+    step: bookingFlow.status === "confirming" ? "summary" : bookingFlow.step || "summary",
+    property: {
+      property_id: propertyId,
+      property_name: property.name,
+      location: listingLocation(property),
+      price,
+      property_type: propertyType,
+      image_url: property.image_url || null,
+      property_source: propertySource,
+      original_source_property_id: propertyId,
+    },
+    answers: {
+      name: bookingFlow.answers?.name || "",
+      phone: bookingFlow.answers?.phone || "",
+      email: bookingFlow.answers?.email || "",
+      date: bookingFlow.answers?.date || "",
+      time: bookingFlow.answers?.time || "",
+      meeting_location: bookingFlow.answers?.meeting_location || "",
+    },
+    availability_status: bookingFlow.availabilityStatus === "Verified Available"
+      ? "Verified Available"
+      : "Not Yet Verified",
+    transcript: (bookingFlow.transcript || []).map(({ role, content }) => ({ role, content })),
+  };
+}
+
+function restoreBookingDraft(draft) {
+  const snapshot = draft.property;
+  const property = {
+    id: snapshot.property_source === "LOCAL_AI" ? snapshot.original_source_property_id : null,
+    property_id: snapshot.property_source === "CRM" ? snapshot.original_source_property_id : null,
+    original_source_property_id: snapshot.original_source_property_id,
+    property_source: snapshot.property_source,
+    name: snapshot.property_name,
+    location: snapshot.location,
+    price: snapshot.price,
+    property_type: snapshot.property_type,
+    image_url: snapshot.image_url,
+  };
+  const status = draft.status === "confirming" ? "summary" : draft.status;
+  return {
+    property,
+    step: status === "summary" ? "summary" : draft.step,
+    answers: draft.answers,
+    availabilityStatus: draft.availability_status,
+    status,
+    booking: null,
+    chatRequested: false,
+    transcript: draft.transcript || [],
+  };
 }
 
 function isSiteVisitIntent(message) {
@@ -627,7 +688,10 @@ function App() {
   const [crmRetry, setCrmRetry] = useState(false);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
+  const [failedMessage, setFailedMessage] = useState(null);
   const teamChatSubmission = useRef(false);
+  const bookingDraftWriteQueue = useRef(Promise.resolve());
+  const bookingDraftWriteVersion = useRef(0);
   const [teamChatRetry, setTeamChatRetry] = useState(false);
   const [error, setError] = useState("");
   const [adminKey, setAdminKey] = useState("");
@@ -659,9 +723,9 @@ function App() {
   const [mobileNav, setMobileNav] = useState(false);
   const messagesArea = useRef(null);
   const previousMessageIds = useRef(new Set(messages.map((message) => message.id)));
+  const previousScrollHeight = useRef(0);
   const initializedMessageScroll = useRef(false);
   const nearChatBottom = useRef(true);
-  const forceChatScroll = useRef(false);
   const chatScrollFrame = useRef(null);
   const inputRef = useRef(null);
   const customerMessageCursor = useRef(null);
@@ -755,16 +819,19 @@ function App() {
     if (!element) return undefined;
     const currentIds = new Set(messages.map((message) => message.id));
     const previousIds = previousMessageIds.current;
-    const replaced = previousIds.size > 0 && ![...previousIds].some((id) => currentIds.has(id));
-    const arrivals = replaced ? [] : messages.filter((message) => !previousIds.has(message.id));
-    const forced = forceChatScroll.current;
+    const arrivals = messages.filter((message) => !previousIds.has(message.id));
     const initial = !initializedMessageScroll.current;
-    const shouldScroll = initial || replaced || forced || (arrivals.length > 0 && nearChatBottom.current);
+    const firstExistingIndex = messages.findIndex((message) => previousIds.has(message.id));
+    const hasOlderArrivals = firstExistingIndex > 0
+      && arrivals.some((message) => messages.indexOf(message) < firstExistingIndex);
+    const shouldScroll = initial || (!hasOlderArrivals && arrivals.length > 0 && nearChatBottom.current);
 
-    if (arrivals.length > 0 && !shouldScroll) {
+    if (arrivals.length > 0 && !shouldScroll && !hasOlderArrivals) {
       setNewMessageCount((count) => count + arrivals.length);
     }
-    if (shouldScroll) {
+    if (hasOlderArrivals && !initial) {
+      element.scrollTop += element.scrollHeight - previousScrollHeight.current;
+    } else if (shouldScroll) {
       setNewMessageCount(0);
       if (initial) {
         element.scrollTo({ top: element.scrollHeight, behavior: "auto" });
@@ -778,9 +845,9 @@ function App() {
         });
       }
     }
+    previousScrollHeight.current = element.scrollHeight;
     previousMessageIds.current = currentIds;
     initializedMessageScroll.current = true;
-    forceChatScroll.current = false;
     return () => {
       if (chatScrollFrame.current !== null) {
         window.cancelAnimationFrame(chatScrollFrame.current);
@@ -829,6 +896,93 @@ function App() {
       setCustomerChatError("This browser cannot restore the secure team-chat session.");
     }
   }, [conversationId]);
+
+  useEffect(() => {
+    if (!conversationId) return undefined;
+    let active = true;
+    const token = sessionStorage.getItem(customerSessionKey(conversationId));
+    if (!token) return undefined;
+    request(`/api/chat/${encodeURIComponent(conversationId)}/history`, {
+      headers: { Authorization: `Bearer ${token}` },
+    }).then((result) => {
+      if (!active || result.conversation_id !== conversationId) return;
+      let restored = normalizeChatMessages(result.messages || []);
+      if (result.booking_draft) {
+        const restoredDraft = restoreBookingDraft(result.booking_draft);
+        const lastTranscriptIndex = restoredDraft.transcript.length - 1;
+        const lastBookingMessageId = lastTranscriptIndex >= 0
+          ? `booking:${conversationId}:transcript:${lastTranscriptIndex}`
+          : null;
+        restored = restored.map((message) => {
+          if (message.external_id !== lastBookingMessageId) return message;
+          if (restoredDraft.status === "summary") {
+            return {
+              ...message,
+              bookingSummary: bookingSummary(
+                restoredDraft.answers,
+                restoredDraft.property,
+                restoredDraft.availabilityStatus,
+              ),
+            };
+          }
+          if (restoredDraft.status === "editing") {
+            return {
+              ...message,
+              bookingEditOptions: bookingOrder.map((field) => [field, bookingLabels[field]]),
+            };
+          }
+          return message;
+        });
+        setBookingFlow(restoredDraft);
+      }
+      restored.forEach((message) => {
+        if (typeof message.external_id === "string") {
+          seenCustomerMessageIds.current.add(message.external_id);
+        }
+      });
+      setMessages((current) => mergeChatMessages(current, restored));
+      if (result.customer_context && typeof result.customer_context === "object") {
+        setCustomerContext((current) => ({ ...current, ...result.customer_context }));
+      }
+      setCustomerChatError("");
+    }).catch((issue) => {
+      if (active && issue.status !== 404) {
+        setCustomerChatError("Saved conversation history could not be restored.");
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [conversationId, setMessages]);
+
+  useEffect(() => {
+    if (!conversationId || !bookingFlow) return;
+    const token = sessionStorage.getItem(customerSessionKey(conversationId));
+    if (!token) return;
+    const draft = serializeBookingDraft(bookingFlow);
+    if (bookingFlow.status !== "confirmed" && !draft) {
+      setError("Your site-visit progress could not be saved because the selected property details are incomplete.");
+      return;
+    }
+
+    const version = ++bookingDraftWriteVersion.current;
+    const saveDraft = async () => {
+      await request(`/api/chat/${encodeURIComponent(conversationId)}/booking-draft`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ draft }),
+      });
+    };
+    bookingDraftWriteQueue.current = bookingDraftWriteQueue.current
+      .catch(() => undefined)
+      .then(saveDraft)
+      .catch((issue) => {
+        console.error("Site-visit progress could not be saved.", issue);
+        if (version === bookingDraftWriteVersion.current) {
+          setError("Your site-visit progress could not be saved. Please keep this page open and try again.");
+        }
+      });
+  }, [bookingFlow, conversationId]);
 
   useEffect(() => {
     const deadline = bookingFlow?.booking?.responseDeadlineAt;
@@ -927,9 +1081,13 @@ function App() {
           item.role === "employee"
           && typeof item.id === "string"
           && !seenCustomerMessageIds.current.has(item.id)
+          && !seenCustomerMessageIds.current.has(item.external_id || `crm:${item.id}`)
         ));
         received.forEach((item) => {
-          if (typeof item.id === "string") seenCustomerMessageIds.current.add(item.id);
+          if (typeof item.id === "string") {
+            seenCustomerMessageIds.current.add(item.id);
+            seenCustomerMessageIds.current.add(item.external_id || `crm:${item.id}`);
+          }
         });
         const nextCursor = responseData.meta?.next_after_id;
         if (typeof nextCursor === "string") customerMessageCursor.current = nextCursor;
@@ -937,18 +1095,15 @@ function App() {
           customerMessageCursor.current = received[received.length - 1].id;
         }
         if (employeeMessages.length) {
-          setMessages((old) => [
-            ...old,
-            ...employeeMessages.map((item) => ({
+          setMessages((old) => mergeChatMessages(old, employeeMessages.map((item) => ({
               role: "employee",
               content: item.content,
               sender_name: item.sender_name,
               properties: [],
-              id: item.id,
-              external_id: item.id,
+              id: item.external_id || `crm:${item.id}`,
+              external_id: item.external_id || `crm:${item.id}`,
               timestamp: item.occurred_at,
-            })),
-          ]);
+            }))));
         }
         setCustomerChatError("");
       } catch (issue) {
@@ -973,6 +1128,10 @@ function App() {
   async function sendMessage(text = input, options = {}) {
     const content = text.trim();
     if (!content || sending) return null;
+    if (failedMessage && options.retry !== true) {
+      setError("Please retry your unsent message before sending another one.");
+      return null;
+    }
     if (
       bookingFlow?.status === "confirmed"
       && bookingFlow.followUpStep
@@ -982,48 +1141,53 @@ function App() {
     }
     const bookingIntent = options.startBooking !== false && isSiteVisitIntent(content);
     const firstTurn = !conversationId && !bookingFlow;
+    const requestConversationId = options.conversationId || conversationId || createChatMessageId();
+    const messageId = options.messageId || createChatMessageId();
+    let customerSessionToken;
+    try {
+      const sessionKey = customerSessionKey(requestConversationId);
+      customerSessionToken = sessionStorage.getItem(sessionKey) || createCustomerSessionToken();
+      sessionStorage.setItem(sessionKey, customerSessionToken);
+    } catch {
+      setError("This browser could not preserve the secure chat session. Your message has not been sent.");
+      return null;
+    }
+
+    setConversationId(requestConversationId);
     setInput("");
     setError("");
-    forceChatScroll.current = true;
-    setMessages((old) => [
-      ...(firstTurn && !old.some((item) => (
-        item.role === "assistant" && item.content === CHAT_WELCOME_MESSAGE
-      ))
-        ? [{ role: "assistant", content: CHAT_WELCOME_MESSAGE }]
-        : []),
-      { role: "user", content },
-    ]);
+    if (options.retry !== true) {
+      const openingGreeting = {
+        role: "assistant",
+        content: CHAT_WELCOME_MESSAGE,
+        external_id: `web:${requestConversationId}:greeting`,
+      };
+      setMessages((old) => mergeChatMessages(old, [
+        ...(firstTurn && !old.some((item) => (
+          item.role === "assistant" && item.content === CHAT_WELCOME_MESSAGE
+        ))
+          ? [openingGreeting]
+          : []),
+        {
+          role: "user",
+          content,
+          external_id: `web:${messageId}:user`,
+        },
+      ]));
+    }
     setSending(true);
     try {
-      const customerSessionToken = conversationId
-        ? sessionStorage.getItem(customerSessionKey(conversationId))
-        : null;
-      let result;
-      try {
-        result = await request("/api/chat", {
-          method: "POST",
-          body: JSON.stringify({
-            conversation_id: conversationId,
-            message: content,
-            customer_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata",
-            greeting_shown: firstTurn,
-            ...(customerSessionToken ? { customer_session_token: customerSessionToken } : {}),
-          }),
-        });
-      } catch (issue) {
-        if (![401, 422].includes(issue.status) || !conversationId) throw issue;
-        sessionStorage.removeItem(customerSessionKey(conversationId));
-        setConversationId(null);
-        setCustomerSessionStatus(null);
-        result = await request("/api/chat", {
-          method: "POST",
-          body: JSON.stringify({
-            message: content,
-            customer_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata",
-            greeting_shown: firstTurn,
-          }),
-        });
-      }
+      const result = await request("/api/chat", {
+        method: "POST",
+        body: JSON.stringify({
+          conversation_id: requestConversationId,
+          message_id: messageId,
+          message: content,
+          customer_timezone: "Asia/Kolkata",
+          greeting_shown: firstTurn,
+          customer_session_token: customerSessionToken,
+        }),
+      });
       setConversationId(result.conversation_id);
       const receivedContext = result.customer_context && typeof result.customer_context === "object"
         ? Object.fromEntries(
@@ -1035,13 +1199,12 @@ function App() {
       setCustomerContext(nextCustomerContext);
       result.customer_context = nextCustomerContext;
       setCrmRetry(result.crm_sync_status === "retry_required" || result.retry_available === true);
+      setFailedMessage(null);
       if (result.customer_session_token) {
         sessionStorage.setItem(customerSessionKey(result.conversation_id), result.customer_session_token);
       }
-      if (result.customer_session_token || customerSessionToken) {
-        setCustomerSessionStatus("connected");
-        setCustomerChatError("");
-      }
+      setCustomerSessionStatus("connected");
+      setCustomerChatError("");
       if (result.control === "human") setSection("chat");
       const responseProperties = result.properties || [];
       const hasBookableProperties = responseProperties.length > 0;
@@ -1053,24 +1216,43 @@ function App() {
         && !bookingProperty
         ? "\n\nWhich property would you like to visit? Select a listing below to continue."
         : "";
-      if (!result.suppress_response && options.suppressChatResponse !== true) {
-        setMessages((old) => [
-          ...old,
+      const fallbackReplies = !result.suppress_response && options.suppressChatResponse !== true
+        ? [
           {
             role: result.response_role || (result.control === "human" ? "employee" : "assistant"),
             content: `${result.message}${selectionPrompt}`,
             properties: responseProperties,
             showSiteVisitAction: allowSiteVisitAction,
+            external_id: `web:${messageId}:assistant`,
           },
           ...(result.followup_message
             ? [{
               role: result.response_role || "assistant",
               content: result.followup_message,
               properties: [],
+              external_id: `web:${messageId}:followup`,
             }]
             : []),
-        ]);
-      }
+        ]
+        : [];
+      const savedTurnMessages = Array.isArray(result.messages)
+        ? result.messages
+        : Array.isArray(result.assistant_messages)
+          ? result.assistant_messages
+          : fallbackReplies;
+      const visibleTurnMessages = options.suppressChatResponse === true
+        ? savedTurnMessages.filter((message) => message.role === "user")
+        : savedTurnMessages;
+      const normalizedVisibleMessages = visibleTurnMessages.map((message) => {
+        if (
+          selectionPrompt
+          && message.external_id === `web:${messageId}:assistant`
+        ) {
+          return { ...message, content: `${message.content}${selectionPrompt}` };
+        }
+        return message;
+      });
+      setMessages((old) => mergeChatMessages(old, normalizedVisibleMessages));
       if (bookingIntent) {
         if (bookingProperty) {
           await startBookingFlow(
@@ -1091,14 +1273,40 @@ function App() {
       if (issue.conversation_id && issue.customer_session_token) {
         setConversationId(issue.conversation_id);
         sessionStorage.setItem(customerSessionKey(issue.conversation_id), issue.customer_session_token);
-        setCustomerSessionStatus("connected");
       }
+      if (options.retry !== true) {
+        setMessages((old) => old.map((message) => (
+          message.external_id === `web:${messageId}:user`
+            ? { ...message, sendFailed: true }
+            : message
+        )));
+      }
+      setFailedMessage({
+        messageId,
+        content,
+        conversationId: requestConversationId,
+        options: {
+          startBooking: options.startBooking,
+          skipBookingFollowUp: options.skipBookingFollowUp,
+          suppressChatResponse: options.suppressChatResponse,
+        },
+      });
       setError(issue.message);
       return null;
     } finally {
       setSending(false);
       inputRef.current?.focus();
     }
+  }
+
+  function retryFailedMessage() {
+    if (!failedMessage) return null;
+    return sendMessage(failedMessage.content, {
+      ...failedMessage.options,
+      conversationId: failedMessage.conversationId,
+      messageId: failedMessage.messageId,
+      retry: true,
+    });
   }
 
   async function handleBookingFollowUp(content) {
@@ -1377,7 +1585,6 @@ function App() {
       ...old,
       transcript: [...(old.transcript || []), userMessage, assistantMessage],
     } : old);
-    forceChatScroll.current = true;
     setMessages((old) => [
       ...old,
       { ...userMessage, properties: [] },
@@ -1440,7 +1647,6 @@ function App() {
 
     setError("");
     setInput("");
-    forceChatScroll.current = true;
     const answers = { ...bookingFlow.answers, [field]: normalizedValue };
     const nextField = bookingOrder.find((item) => !answers[item]);
     const userTranscriptMessage = { role: "user", content: value };
@@ -1642,7 +1848,6 @@ function App() {
         booking,
         chatRequested: false,
       });
-      forceChatScroll.current = true;
       setMessages((old) => [
         ...old.filter((item) => !item.bookingSummary),
         {
@@ -1747,7 +1952,6 @@ function App() {
         ...old,
         transcript: [...(old.transcript || []), customerQuestion],
       } : old);
-      forceChatScroll.current = true;
       setMessages((old) => [...old, { ...customerQuestion, properties: [] }]);
     }
     try {
@@ -1934,7 +2138,11 @@ function App() {
     setCustomerSessionStatus(null);
     setCustomerChatError("");
     setCrmRetry(false);
+    setFailedMessage(null);
     setError("");
+    nearChatBottom.current = true;
+    previousMessageIds.current = new Set();
+    setNewMessageCount(0);
     setMessages(initialMessages);
   }
 
@@ -2100,8 +2308,9 @@ function App() {
                       <span className="new-messages-count">{newMessageCount}</span>
                     </button>
                   </div>
-                  {(error || crmRetry) && <div className="chat-error" role="status">
+                  {(error || crmRetry || failedMessage) && <div className="chat-error" role="status">
                     <CircleHelp size={14} /> {error || "Your enquiry has not been confirmed yet."}
+                    {failedMessage && <button type="button" onClick={retryFailedMessage} disabled={sending}>Retry message</button>}
                     {teamChatRetry && <button type="button" onClick={() => requestTeamMemberChat()}>Retry team chat</button>}
                     {crmRetry && <button type="button" onClick={() => sendMessage("Please retry saving my enquiry.", { startBooking: false })} disabled={sending}>Retry enquiry</button>}
                   </div>}

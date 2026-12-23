@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session
 
-from .agent import haven_demo_listings_enabled, search_inventory
+from .agent import search_inventory
 from .models import Enquiry
 
 _EMAIL_PATTERN = re.compile(
@@ -104,6 +104,40 @@ def _extract_location(text: str, awaiting_location: bool) -> str | None:
     return candidate
 
 
+def _answers_current_sales_step(text: str, step: str) -> bool:
+    if step == "name":
+        if re.search(r"\b(?:my name is|name is|this is|call me)\s+\S+", text, re.IGNORECASE):
+            return True
+        words = re.sub(r"[?.!,]+$", "", text.strip()).split()
+        return bool(
+            1 <= len(words) <= 4
+            and words[0].casefold() not in {
+                "what", "who", "where", "when", "why", "how", "can", "could", "would",
+            }
+        )
+    if step == "location":
+        return bool(
+            re.search(r"\b(?:in|near|around|at)\s+[A-Za-z]", text, re.IGNORECASE)
+            or re.fullmatch(r"[A-Za-z][A-Za-z .'-]{0,78}[?.!]?", text.strip())
+        )
+    if step == "intent":
+        return _intent_from_text(text)[0] is not None
+    if step == "seller_property_type":
+        return bool(_extract_property_preferences(text).get("property_type"))
+    if step == "seller_expected_price":
+        return "budget" in _extract_property_preferences(text)
+    if step == "callback_time":
+        return bool(
+            _parse_date(text, datetime.now(ZoneInfo(_CALLBACK_TIMEZONE)))[0]
+            or _parse_time(text)[0]
+        )
+    if step == "phone":
+        return bool(_extract_contact(text, awaiting_phone=True, awaiting_email=False).get("phone"))
+    if step == "email":
+        return bool(_extract_contact(text, awaiting_phone=False, awaiting_email=True).get("email"))
+    return False
+
+
 def _extract_property_preferences(text: str) -> dict[str, Any]:
     values: dict[str, Any] = {}
     normalized = text.casefold()
@@ -150,7 +184,7 @@ def _extract_contact(text: str, *, awaiting_phone: bool, awaiting_email: bool) -
     phone_match = next(
         (
             match for match in phone_matches
-            if 8 <= len(re.sub(r"\D", "", match.group(0))) <= 15
+            if len(re.sub(r"\D", "", match.group(0))) in {10, 12}
         ),
         None,
     )
@@ -160,8 +194,9 @@ def _extract_contact(text: str, *, awaiting_phone: bool, awaiting_email: bool) -
     if phone_match and (phone_was_requested or phone_match.group(0).lstrip().startswith("+")):
         raw_phone = phone_match.group(0).strip()
         digits = re.sub(r"\D", "", raw_phone)
-        if raw_phone.lstrip().startswith("+") and 8 <= len(digits) <= 15 and not digits.startswith("0"):
-            result["phone"] = f"+{digits}"
+        mobile = digits if len(digits) == 10 else digits[2:] if digits.startswith("91") else ""
+        if len(mobile) == 10 and mobile[0] in "6789":
+            result["phone"] = f"+91{mobile}"
         else:
             result["phone_invalid"] = True
     elif phone_was_requested and awaiting_phone:
@@ -519,6 +554,16 @@ def advance_sales_conversation(
         enquiry.summary = _format_requirements_summary(requirements)
         return SalesTurn(message="No problem! Is there anything else I can help you with?")
 
+    if (
+        active
+        and "?" in text
+        and not affirmative
+        and not negative
+        and not _looks_like_sales_request(text)
+        and not _answers_current_sales_step(text, step)
+    ):
+        return None
+
     if not active and not _looks_like_sales_request(text):
         return None
     if flow.get("status") == "complete" and _looks_like_sales_request(text):
@@ -575,7 +620,10 @@ def advance_sales_conversation(
     if location:
         requirements["location"] = location
 
-    requirements.update(_extract_property_preferences(text))
+    property_preferences = _extract_property_preferences(text)
+    requirements.update(property_preferences)
+    if requirements.get("customer_intent") == "SELL" and "budget" in property_preferences:
+        requirements["seller_expected_price"] = requirements["budget"]
     if explicit_site_visit_request and requirements.get("callback_requested") and (
         flow.get("crm_sync_status") != "saved"
     ):
@@ -676,6 +724,14 @@ def advance_sales_conversation(
     if callback_asked or (step == "consultant" and affirmative_with_detail):
         requirements["callback_requested"] = True
         requirements["callback_status"] = "CALLBACK_REQUESTED"
+        if not requirements.get("interested_property_ids"):
+            requirements["interested_property_ids"] = list(
+                requirements.get("recommended_property_ids") or []
+            )
+        if not requirements.get("interested_property_refs"):
+            requirements["interested_property_refs"] = list(
+                requirements.get("recommended_property_refs") or []
+            )
     if requirements.get("callback_requested"):
         requirements["preferred_callback_timezone"] = _CALLBACK_TIMEZONE
         requirements["callback_workflow"] = {
@@ -758,22 +814,22 @@ def advance_sales_conversation(
     elif (
         not site_visit_requested
         and requirements.get("customer_intent") == "SELL"
-        and not requirements.get("seller_property_details_collected")
+        and not requirements.get("seller_expected_price")
     ):
-        flow.update(status="active", step="seller_details")
-        response = "What else should we tell our property team about it, such as its size, condition, or key features?"
+        flow.update(status="active", step="seller_expected_price")
+        response = "What is your expected selling price?"
     elif callback_pending and not requirements.get("preferred_callback_at"):
         flow.update(status="active", step="callback_time")
-        response = "Sure! When would you be available for a call from our property consultant?"
+        response = "May I know your availability for a call?"
     elif callback_pending and not requirements.get("phone"):
         flow.update(status="active", step="phone")
         if phone_invalid:
             response = "That phone number doesn't look valid. Please include the country code, for example +91 98765 43210."
         else:
             response = (
-                f"{_format_callback_confirmation(requirements)}Thank you! Could you please share your contact number?"
+                f"{_format_callback_confirmation(requirements)}May I have your phone number?"
                 if callback_confirmed
-                else "Thank you! Could you please share your contact number?"
+                else "May I have your phone number?"
             )
     elif callback_pending and not requirements.get("email"):
         flow.update(status="active", step="email")
@@ -781,9 +837,9 @@ def advance_sales_conversation(
             response = "That email address doesn't look valid. Please enter a valid email address."
         else:
             response = (
-                f"{_format_callback_confirmation(requirements)}Thank you! Could you also share your email address?"
+                f"{_format_callback_confirmation(requirements)}May I have your email address?"
                 if callback_confirmed
-                else "Could you also share your email address?"
+                else "May I have your email address?"
             )
     elif callback_pending:
         flow.update(status="complete", step="complete", crm_sync_status="pending")
@@ -820,13 +876,17 @@ def advance_sales_conversation(
                     db,
                     filters,
                     include_crm=True,
-                    include_demo=haven_demo_listings_enabled(),
+                    include_demo=False,
                 )
                 eligible_properties = [
                     item
                     for item in inventory.get("properties", [])
-                    if not (item.get("demo_data") is True or item.get("source") == "haven_demo")
-                    or str(item.get("availability") or "").strip().casefold().startswith("available")
+                    if item.get("demo_data") is not True
+                    and item.get("source") != "haven_demo"
+                    and (
+                        item.get("source") == "crm"
+                        or item.get("property_source") == "CRM"
+                    )
                 ]
                 properties = _deduplicate_cross_source_properties(eligible_properties)
                 flow["last_search_key"] = search_key
@@ -857,51 +917,29 @@ def advance_sales_conversation(
                 return None
 
             crm_status = inventory.get("crm_status")
-            live_count = sum(
-                1 for item in properties
-                if item.get("source") == "crm" or item.get("property_source") == "CRM"
-            )
-            sample_count = sum(
-                1 for item in properties
-                if item.get("demo_data") is True or item.get("source") == "haven_demo"
-            )
             if crm_status in {"unavailable", "not_configured"}:
-                if sample_count:
-                    response = (
-                        f"I found {sample_count} matching HAVEN demo listing{'s' if sample_count != 1 else ''} "
-                        f"in {requirements['location']}. They are illustrative, and live availability cannot "
-                        "be confirmed right now."
-                    )
-                else:
-                    response = "I can't access current property listings right now."
+                response = "I can't access current property listings right now."
             elif properties:
                 response = (
-                    f"Here are some properties available in {requirements['location']} "
-                    "that match your requirements."
+                    f"Here are the properties available in {requirements['location']}."
                 )
-                if live_count and sample_count:
-                    response += (
-                        f" I found {live_count} CRM listing{'s' if live_count != 1 else ''} and "
-                        f"{sample_count} HAVEN demo listing{'s' if sample_count != 1 else ''}; "
-                        "demo listings are illustrative."
-                    )
-                elif live_count:
-                    response += f" I found {live_count} matching CRM listing{'s' if live_count != 1 else ''}."
-                elif sample_count:
-                    response += (
-                        f" I found {sample_count} HAVEN demo listing{'s' if sample_count != 1 else ''}; "
-                        "they are illustrative, and no CRM listing matches right now."
-                    )
             elif crm_status in {"unavailable", "not_configured"}:
                 response = "I can't access current property listings right now."
             else:
                 response = f"I couldn't find a matching available property in {requirements['location']} right now."
             if not site_visit_requested:
                 followup_message = (
-                    "Would you like me to connect you with my colleague for a better understanding?"
+                    "Can I connect you with my colleague for a better understanding?"
                 )
         else:
-            response = f"I can connect you with a property consultant about selling in {requirements['location']}. Would you like me to arrange a callback?"
+            expected_price = requirements.get("seller_expected_price")
+            response = (
+                f"Thanks, I've noted your {str(requirements.get('property_type') or 'property').lower()} "
+                f"in {requirements['location']} with an expected price of ₹{expected_price:,.0f}."
+            )
+            followup_message = (
+                "Can I connect you with my colleague for a better understanding?"
+            )
         if site_visit_requested:
             site_visit_workflow.update(
                 status="SEARCHING",

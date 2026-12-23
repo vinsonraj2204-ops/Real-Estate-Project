@@ -1,0 +1,64 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mergeChatMessages } from "./chatHistory.js";
+
+test("history merge preserves a long chronological transcript and property cards", () => {
+  const localMessages = [];
+  const serverMessages = [];
+
+  for (let exchange = 0; exchange < 15; exchange += 1) {
+    const userExternalId = `web:message-${exchange}:user`;
+    const assistantExternalId = `web:message-${exchange}:assistant`;
+    localMessages.push(
+      { external_id: userExternalId, role: "user", content: `Question ${exchange}` },
+      {
+        external_id: assistantExternalId,
+        role: "assistant",
+        content: `Answer ${exchange}`,
+        properties: exchange === 2 ? [{ property_id: "crm-porur-1" }] : [],
+      },
+    );
+    serverMessages.push(
+      {
+        id: exchange * 2 + 1,
+        external_id: userExternalId,
+        sequence: exchange * 2 + 1,
+        role: "user",
+        content: `Question ${exchange}`,
+      },
+      {
+        id: exchange * 2 + 2,
+        external_id: assistantExternalId,
+        sequence: exchange * 2 + 2,
+        role: "assistant",
+        content: `Answer ${exchange}`,
+        properties: exchange === 2 ? [{ property_id: "crm-porur-1" }] : [],
+      },
+    );
+  }
+
+  const merged = mergeChatMessages(localMessages, serverMessages);
+
+  assert.equal(merged.length, 30);
+  assert.deepEqual(merged.map((message) => message.content), serverMessages.map((message) => message.content));
+  assert.equal(merged[5].properties[0].property_id, "crm-porur-1");
+  assert.equal(mergeChatMessages(merged, serverMessages).length, 30);
+});
+
+test("history merge reconciles pre-ID local messages without losing cached cards", () => {
+  const cachedCards = [{ property_id: "crm-porur-1" }];
+  const merged = mergeChatMessages(
+    [{ role: "assistant", content: "Porur homes are available.", properties: cachedCards }],
+    [{
+      id: 8,
+      sequence: 8,
+      role: "assistant",
+      content: "Porur homes are available.",
+      properties: [],
+    }],
+  );
+
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].id, "server:8");
+  assert.deepEqual(merged[0].properties, cachedCards);
+});
