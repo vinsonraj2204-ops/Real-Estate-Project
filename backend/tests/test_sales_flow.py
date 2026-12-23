@@ -29,6 +29,54 @@ def enquiry_for(db):
     return db.query(Enquiry).filter_by(conversation_id="sales-flow-conversation").one()
 
 
+def test_missing_for_in_property_request_enters_name_then_intent_workflow(db, monkeypatch):
+    enquiry = enquiry_for(db)
+    property_item = {
+        "property_id": "crm-pallavaram-1",
+        "property_ref": "crm:crm-pallavaram-1",
+        "source": "crm",
+        "demo_data": False,
+        "name": "Pallavaram Homes",
+        "location": "Pallavaram",
+        "transaction_type": "sale",
+    }
+    search_calls = []
+    monkeypatch.setattr(
+        sales_flow,
+        "search_inventory",
+        lambda *_args, **_kwargs: search_calls.append(True) or {
+            "crm_status": "connected",
+            "properties": [property_item],
+        },
+    )
+
+    turn = advance_sales_conversation(
+        db, enquiry, "i am looking property in pallavaram", "Asia/Kolkata",
+    )
+
+    assert turn.message == "Sure sir, may I know your name?"
+    assert turn.properties == []
+    assert enquiry.requirements["location"] == "pallavaram"
+    assert enquiry.requirements["sales_assistant"]["step"] == "name"
+    assert search_calls == []
+
+    turn = advance_sales_conversation(db, enquiry, "Josh", "Asia/Kolkata")
+    assert turn.message == "Are you looking to sell or buy in pallavaram?"
+
+    turn = advance_sales_conversation(
+        db, enquiry, "I am looking to buy", "Asia/Kolkata",
+    )
+    assert turn.message == "Here are the properties available in pallavaram."
+    assert turn.properties == [property_item]
+    assert turn.followup_message == (
+        "Can I connect you with my colleague for a better understanding?"
+    )
+    assert search_calls == [True]
+
+    turn = advance_sales_conversation(db, enquiry, "Yes", "Asia/Kolkata")
+    assert turn.message == "May I know your availability for a call?"
+
+
 def test_buyer_flow_collects_name_intent_and_searches_only_real_crm_listings(db, monkeypatch):
     enquiry = enquiry_for(db)
     now = datetime(2026, 12, 23, 11, 30, tzinfo=ZoneInfo("Asia/Kolkata"))
@@ -36,13 +84,13 @@ def test_buyer_flow_collects_name_intent_and_searches_only_real_crm_listings(db,
         db, enquiry, "I'm looking for a 3 BHK apartment in Porur under ₹1 crore.",
         "Asia/Kolkata", now=now,
     )
-    assert turn.message == "Sure! May I know your name?"
+    assert turn.message == "Sure sir, may I know your name?"
     assert enquiry.requirements["location"] == "Porur"
     assert enquiry.requirements["bhk"] == 3
     assert enquiry.requirements["budget"] == 10_000_000
 
     turn = advance_sales_conversation(db, enquiry, "Josh", "Asia/Kolkata", now=now)
-    assert turn.message == "Nice to meet you, Josh. Are you looking to buy, sell, or rent a property in Porur?"
+    assert turn.message == "Are you looking to sell or buy in Porur?"
     assert enquiry.customer_name == "Josh"
 
     search_calls = []
@@ -170,9 +218,9 @@ def test_tl_buyer_flow_includes_all_deduplicated_crm_results(db, monkeypatch):
     turn = advance_sales_conversation(
         db, enquiry, "I'm looking for a property at Porur.", "Asia/Kolkata", now=now
     )
-    assert turn.message == "Sure! May I know your name?"
+    assert turn.message == "Sure sir, may I know your name?"
     turn = advance_sales_conversation(db, enquiry, "Josh", "Asia/Kolkata", now=now)
-    assert turn.message == "Nice to meet you, Josh. Are you looking to buy, sell, or rent a property in Porur?"
+    assert turn.message == "Are you looking to sell or buy in Porur?"
     turn = advance_sales_conversation(
         db, enquiry, "I'm looking to buy in Porur.", "Asia/Kolkata", now=now
     )
@@ -494,7 +542,7 @@ def test_seller_flow_collects_property_type_location_and_expected_price(db):
     turn = advance_sales_conversation(
         db, enquiry, "I want to sell my apartment in Chennai.", "Asia/Kolkata",
     )
-    assert turn.message == "Sure! May I know your name?"
+    assert turn.message == "Sure sir, may I know your name?"
     turn = advance_sales_conversation(db, enquiry, "Josh", "Asia/Kolkata")
     assert turn.message == "What is your expected selling price?"
     turn = advance_sales_conversation(db, enquiry, "₹80 lakhs", "Asia/Kolkata")

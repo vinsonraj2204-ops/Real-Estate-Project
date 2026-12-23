@@ -1144,6 +1144,38 @@ def test_chat_uses_the_approved_first_greeting_once(monkeypatch, db):
     assert followup["message"] == "Welcome back. What can I help you with?"
 
 
+def test_chat_routes_property_location_wording_to_persisted_sales_workflow(monkeypatch, db):
+    from backend.app import main
+
+    monkeypatch.setattr(main, "queue_conversation_sync", lambda *_args: 1)
+    monkeypatch.setattr(
+        main,
+        "get_crm_conversation_state",
+        lambda *_args: {"mode": "ai", "version": 1, "waiting_for_employee": False},
+    )
+    monkeypatch.setattr(
+        main,
+        "generate_response",
+        lambda *_args: pytest.fail("A sales workflow turn must not fall through to the model."),
+    )
+
+    greeting = chat(ChatRequest(message="hi"), db)
+    result = chat(ChatRequest(
+        conversation_id=greeting["conversation_id"],
+        customer_session_token=greeting["customer_session_token"],
+        message="i am looking property in pallavaram",
+    ), db)
+
+    assert greeting["message"] == "Hi, I am from HAVEN Real Estate. How can I help you today?"
+    assert result["message"] == "Sure sir, may I know your name?"
+    assert result["properties"] == []
+    enquiry = db.scalar(
+        select(Enquiry).where(Enquiry.conversation_id == greeting["conversation_id"])
+    )
+    assert enquiry.requirements["location"] == "pallavaram"
+    assert enquiry.requirements["sales_assistant"]["step"] == "name"
+
+
 def test_frontend_greeting_is_saved_once_and_suppresses_duplicate_reply(monkeypatch, db):
     from backend.app import main
 

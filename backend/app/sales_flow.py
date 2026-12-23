@@ -378,7 +378,7 @@ def _looks_like_sales_request(text: str) -> bool:
         )
         or re.search(r"\b(?:callback|call back|call me|consultant|property team|real person|human|speak to someone|talk to someone)\b", text, re.IGNORECASE)
         or re.search(
-            r"\b(?:looking for|search(?:ing)? for|find|need|want)\b.{0,60}\b"
+            r"\b(?:looking(?:\s+for)?|search(?:ing)?\s+for|find|need|want)\b.{0,60}\b"
             r"(?:property|properties|home|house|apartment|flat|villa|land|plot|3\s*bhk|2\s*bhk)\b",
             text,
             re.IGNORECASE,
@@ -796,14 +796,10 @@ def advance_sales_conversation(
         response = "Which area or city are you interested in?"
     elif not requirements.get("customer_name") and not site_visit_requested:
         flow.update(status="active", step="name")
-        response = "Sure! May I know your name?"
+        response = "Sure sir, may I know your name?"
     elif not requirements.get("customer_intent") and not site_visit_requested:
         flow.update(status="active", step="intent")
-        first_name = str(requirements["customer_name"]).split()[0]
-        response = (
-            f"Nice to meet you, {first_name}. Are you looking to buy, sell, or rent "
-            f"a property in {requirements['location']}?"
-        )
+        response = f"Are you looking to sell or buy in {requirements['location']}?"
     elif (
         not site_visit_requested
         and requirements.get("customer_intent") == "SELL"
