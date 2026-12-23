@@ -26,11 +26,11 @@ const API_BASE = configuredApiBase
     : "";
 const CRM_API_BASE = import.meta.env.VITE_CRM_API_URL?.trim().replace(/\/+$/, "") || "";
 const BOOKING_ORGANIZATION_ID = import.meta.env.VITE_PUBLIC_ORGANIZATION_ID?.trim() || "";
-const CHATBOT_NAME = "ShinecoreX CRM Bot";
+const CHATBOT_NAME = "HAVEN AI";
 const TELEGRAM_USERNAME = "@SHINECOREX_CRM_BOT";
 const TELEGRAM_LINK = "https://t.me/SHINECOREX_CRM_BOT";
 const initialMessages = [
-  { role: "assistant", content: "Hi! 👋 Welcome! I'm ShinecoreX CRM Bot, your real estate assistant. Looking for your dream home, an investment property, or a rental? I'd be happy to help!", properties: [] },
+  { role: "assistant", content: "Hi! Welcome to HAVEN Real Estate. How can I help you today?", properties: [] },
 ];
 const suggestions = [
   "Find properties in Chennai",
@@ -544,6 +544,7 @@ function App() {
   const [bookingTimeLeft, setBookingTimeLeft] = useState(null);
   const [customerSessionStatus, setCustomerSessionStatus] = useState(null);
   const [customerChatError, setCustomerChatError] = useState("");
+  const [crmRetry, setCrmRetry] = useState(false);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const teamChatSubmission = useRef(false);
@@ -914,6 +915,7 @@ function App() {
           body: JSON.stringify({
             conversation_id: conversationId,
             message: content,
+            customer_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata",
             ...(customerSessionToken ? { customer_session_token: customerSessionToken } : {}),
           }),
         });
@@ -924,10 +926,14 @@ function App() {
         setCustomerSessionStatus(null);
         result = await request("/api/chat", {
           method: "POST",
-          body: JSON.stringify({ message: content }),
+          body: JSON.stringify({
+            message: content,
+            customer_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata",
+          }),
         });
       }
       setConversationId(result.conversation_id);
+      setCrmRetry(result.crm_sync_status === "retry_required" || result.retry_available === true);
       if (result.customer_session_token) {
         sessionStorage.setItem(customerSessionKey(result.conversation_id), result.customer_session_token);
       }
@@ -1821,6 +1827,7 @@ function App() {
     setBookingTimeLeft(null);
     setCustomerSessionStatus(null);
     setCustomerChatError("");
+    setCrmRetry(false);
     setError("");
     setMessages(initialMessages);
   }
@@ -1829,6 +1836,7 @@ function App() {
     if (!item?.conversationId || !Array.isArray(item.messages)) return;
     setInput("");
     setError("");
+    setCrmRetry(false);
     setSection("chat");
     customerMessageCursor.current = null;
     seenCustomerMessageIds.current = new Set(
@@ -1989,9 +1997,10 @@ function App() {
                       <span className="new-messages-count">{newMessageCount}</span>
                     </button>
                   </div>
-                  {error && <div className="chat-error">
-                    <CircleHelp size={14} /> {error}
+                  {(error || crmRetry) && <div className="chat-error" role="status">
+                    <CircleHelp size={14} /> {error || "The CRM has not confirmed your enquiry yet."}
                     {teamChatRetry && <button type="button" onClick={() => requestTeamMemberChat()}>Retry team chat</button>}
+                    {crmRetry && <button type="button" onClick={() => sendMessage("Please retry saving my enquiry.", { startBooking: false })} disabled={sending}>Retry CRM handover</button>}
                   </div>}
                   <div className="composer-wrap">
                     {!bookingFlow && !isFreshChat && messages.length < 3 && <div className="suggestion-row">{suggestions.map((prompt) => <button key={prompt} onClick={() => sendMessage(prompt)}>{prompt}<ArrowUpRight size={12} /></button>)}</div>}

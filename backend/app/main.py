@@ -10,13 +10,13 @@ from datetime import date, datetime, time, timedelta, timezone
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import String, create_engine, func, inspect, or_, select, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, selectinload
@@ -50,6 +50,7 @@ from .crm_integration import (
 )
 from .database import Base, SessionLocal, engine, get_db
 from .models import ChatMessage, Conversation, Enquiry, Property
+from .sales_flow import advance_sales_conversation, build_handoff_summary
 from .seed import seed_properties
 
 load_dotenv()
@@ -179,6 +180,16 @@ class ChatRequest(BaseModel):
     conversation_id: str | None = None
     message: str = Field(min_length=1, max_length=4000)
     customer_session_token: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{43}$")
+    customer_timezone: str = Field(default="Asia/Kolkata", min_length=1, max_length=80)
+
+    @field_validator("customer_timezone")
+    @classmethod
+    def valid_customer_timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError) as error:
+            raise ValueError("A valid IANA timezone is required.") from error
+        return value
 
 
 class ChatHumanHandoffRequest(BaseModel):
@@ -2219,20 +2230,17 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
     db.commit()
     control_state = get_crm_conversation_state(db, conversation_id)
     if control_state["mode"] == "human":
-        answer = (
-            "Sure! I’ve notified our property team and will connect you with an employee. "
-            "Please wait while we assign someone to assist you.\n\nEstimated waiting time: 02:00"
-        )
-        handoff_message = ChatMessage(
+        answer = "Your message has been shared with the property team. A team member will reply here."
+        status_message = ChatMessage(
             conversation_id=conversation_id,
-            role="employee",
+            role="model",
             content=answer,
             channel=conversation.channel or "live_chat",
             created_at=datetime.now(timezone.utc).replace(tzinfo=None),
         )
-        db.add(handoff_message)
+        db.add(status_message)
         db.flush()
-        sync_record_id = queue_conversation_sync(db, conversation, enquiry, [handoff_message])
+        queue_conversation_sync(db, conversation, enquiry, [status_message])
         db.commit()
         return {
             "conversation_id": conversation_id,
@@ -2254,6 +2262,94 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
         }
     if conversation.crm_linked:
         _import_employee_history(db, conversation_id)
+    sales_turn = advance_sales_conversation(
+        db,
+        enquiry,
+        payload.message.strip(),
+        payload.customer_timezone,
+    )
+    if sales_turn is not None:
+        crm_sync_status = None
+        reply_control = control_state
+        if sales_turn.should_sync:
+            try:
+                if sales_turn.should_handoff:
+                    reply_control = request_crm_conversation_handoff(
+                        db,
+                        conversation_id,
+                        build_handoff_summary(enquiry),
+                    )
+                else:
+                    reply_control = sync_crm_conversation_now(db, conversation_id)
+            except CRMRequestError as error:
+                logger.warning(
+                    "HAVEN sales lead handover failed for conversation %s (status=%s).",
+                    conversation_id,
+                    error.status or "unavailable",
+                )
+                requirements = dict(enquiry.requirements or {})
+                flow = dict(requirements.get("sales_assistant") or {})
+                flow.update(status="active", step="crm_retry", crm_sync_status="failed")
+                requirements["sales_assistant"] = flow
+                enquiry.requirements = requirements
+                sales_turn.message = (
+                    "I’ve kept your enquiry details in this conversation, but the CRM has not "
+                    "confirmed the save and team handover. Please retry; I won’t mark it as "
+                    "recorded until the CRM confirms."
+                )
+                sales_turn.retry_required = True
+                crm_sync_status = "retry_required"
+            else:
+                requirements = dict(enquiry.requirements or {})
+                flow = dict(requirements.get("sales_assistant") or {})
+                flow.update(status="complete", step="complete", crm_sync_status="saved")
+                requirements["sales_assistant"] = flow
+                enquiry.requirements = requirements
+                enquiry.lead_status = "New"
+                crm_sync_status = "saved"
+                customer_name = enquiry.customer_name or "Thank you"
+                if sales_turn.should_handoff:
+                    callback_date = requirements.get("preferred_callback_date")
+                    callback_time = requirements.get("preferred_callback_time")
+                    callback_timezone = requirements.get("preferred_callback_timezone") or payload.customer_timezone
+                    sales_turn.message = (
+                        f"Thank you, {customer_name}. Your enquiry has been recorded and sent to our "
+                        f"property team. Your preferred callback time is {callback_date} at "
+                        f"{callback_time} ({callback_timezone}); the team will review and confirm "
+                        "availability. Is there anything else I can help with?"
+                    )
+                else:
+                    sales_turn.message = (
+                        f"Thank you, {customer_name}. Your property enquiry has been recorded in our "
+                        "CRM. If you’d like a consultant to call, just let me know."
+                    )
+
+        assistant_message = ChatMessage(
+            conversation_id=conversation_id,
+            role="model",
+            content=sales_turn.message,
+            channel=conversation.channel or "live_chat",
+            created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        )
+        db.add(assistant_message)
+        conversation.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.flush()
+        queue_conversation_sync(db, conversation, enquiry, [assistant_message])
+        db.commit()
+        return {
+            "conversation_id": conversation_id,
+            "message": sales_turn.message,
+            "properties": sales_turn.properties,
+            "demo_data": False,
+            "control": (
+                "human" if reply_control.get("mode") == "human"
+                else "waiting" if reply_control.get("waiting_for_employee")
+                else "ai"
+            ),
+            **({"crm_sync_status": crm_sync_status} if crm_sync_status else {}),
+            **({"retry_available": True} if sales_turn.retry_required else {}),
+            **({"customer_session_token": issued_session_token} if issued_session_token else {}),
+        }
     try:
         answer, properties = generate_response(db, conversation_id)
     except RuntimeError as exc:
@@ -2283,7 +2379,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
         properties = []
     assistant_message = ChatMessage(
         conversation_id=conversation_id,
-        role="employee" if human_handoff else "model",
+        role="model",
         content=answer,
         channel=conversation.channel or "live_chat",
         created_at=datetime.now(timezone.utc).replace(tzinfo=None),

@@ -24,6 +24,7 @@ _REQUIREMENTS_SCHEMA = {
         "phone": {"type": "STRING"},
         "email": {"type": "STRING"},
         "customer_type": {"type": "STRING", "enum": ["buyer", "seller", "tenant", "investor", "general"]},
+        "customer_intent": {"type": "STRING", "enum": ["BUY", "SELL", "RENT"]},
         "property_type": {"type": "STRING"},
         "bhk": {"type": "INTEGER"},
         "bathrooms": {"type": "INTEGER"},
@@ -36,6 +37,12 @@ _REQUIREMENTS_SCHEMA = {
         "possession_preference": {"type": "STRING"},
         "amenities": {"type": "ARRAY", "items": {"type": "STRING"}},
         "timeline": {"type": "STRING"},
+        "callback_requested": {"type": "BOOLEAN"},
+        "preferred_callback_date": {"type": "STRING", "description": "ISO local date requested for a consultant callback."},
+        "preferred_callback_time": {"type": "STRING", "description": "24-hour local time requested for a consultant callback."},
+        "preferred_callback_timezone": {"type": "STRING", "description": "IANA timezone for the preferred callback."},
+        "preferred_callback_at": {"type": "STRING", "description": "UTC timestamp for the preferred callback, only after date/time are clear."},
+        "interested_property_ids": {"type": "ARRAY", "items": {"type": "STRING"}},
         "additional_requirements": {"type": "STRING"},
     },
 }
@@ -97,11 +104,11 @@ def haven_demo_listings_enabled() -> bool:
     raise RuntimeError("HAVEN_ENABLE_DEMO_LISTINGS must be set to true or false.")
 
 
-_SYSTEM_INSTRUCTION = """You are ShinecoreX CRM Bot, the official real-estate assistant in the HAVEN AI Agent website, serving homes across India. ShinecoreX CRM is the connected CRM. When your identity is relevant, use the exact name ShinecoreX CRM Bot; do not identify yourself as Haven or rename the website or CRM. Reply in the customer's language, including English or Tamil. Sound natural, warm and concise; avoid robotic openings and unnecessary repetition.
+_SYSTEM_INSTRUCTION = """You are HAVEN AI, the real-estate sales assistant for the HAVEN website, serving homes across India. ShinecoreX CRM is the connected CRM. Reply in the customer's language, including English or Tamil. Sound natural, warm and concise; avoid robotic openings and unnecessary repetition.
 Use only property records returned by the inventory tools. Never invent prices, features, availability, addresses, or property details. A tool result marks whether Haven demo listings are enabled. When disabled, recommend only live ShinecoreX CRM properties and do not substitute demo listings if the CRM is unavailable or has no eligible matches. When enabled, identify illustrative Haven demo listings clearly and never present them as live CRM inventory. Note that CRM availability can change. Use the returned property_ref when retrieving or comparing a listing. If there are no exact matches, say so plainly, then offer only tool-returned alternatives, if any. State their actual locations. The database has no distance data: do not call alternatives nearby, closest, nearest, or near the requested location.
 Treat a message that contains only a location as a property search. Search that location and return only the matching records allowed by the inventory tool.
-For every customer message, extract requirements, classify the enquiry and save the lead. Merge new facts with the conversation context; never overwrite a known fact with an unknown value.
-Ask only for useful missing information and never repeat questions already answered. For a property search result, invite the customer to learn more or request a site visit; do not claim a visit is booked.
+For every customer message, extract requirements and classify the enquiry. Merge new facts with the conversation context; never overwrite a known fact with an unknown value. Ask one useful question at a time, remember supplied name, location, intent, contact details, and preferences, and do not repeat answered questions. Recognize buyers, sellers, and renters from natural language. Treat name, phone, and email as unverified until explicitly supplied by the customer. A successful local enquiry save is not proof of CRM delivery; never claim that a CRM lead was saved or the sales team was notified unless the application confirms that operation succeeded.
+For property search results, invite the customer to learn more, request a consultant, or schedule a site visit; do not claim a visit is booked. Do not claim callback availability is confirmed until the sales team confirms it.
 You do not have a customer-booking lookup tool. Never claim that a person has or has not booked based on a name, lead record, phone number, email address, or chat history, and never infer booking ownership from property availability. Only the authenticated CRM booking lookup can verify a booking for a customer and property. If asked to validate an existing booking, explain that a name alone cannot verify it. Direct Telegram customers to secure account linking and /myvisits; for website customers, ask for a booking reference or direct them to the property team. Never reveal another customer's booking details.
 Budgets and prices are INR. Sale budgets must be converted to rupees. Rental prices are monthly rent in INR.
 Keep conversational text separate from the property cards supplied by the database. Use clean, standard Markdown when it improves readability: short paragraphs, bold listing names, and bullets for key facts. Never emit escaped Markdown, raw HTML, backslash-decorated text, or fabricated listing data.
@@ -115,6 +122,7 @@ This is an isolated CRM test session. You have no access to live inventory, cust
 _REQUIREMENT_TEXT_FIELDS = {
     "customer_name",
     "customer_type",
+    "customer_intent",
     "phone",
     "email",
     "property_type",
@@ -124,9 +132,16 @@ _REQUIREMENT_TEXT_FIELDS = {
     "furnishing",
     "possession_preference",
     "timeline",
+    "customer_timezone",
+    "preferred_callback_date",
+    "preferred_callback_time",
+    "preferred_callback_timezone",
+    "preferred_callback_at",
     "additional_requirements",
 }
 _REQUIREMENT_INTEGER_FIELDS = {"bhk", "bathrooms", "size_sqft"}
+_REQUIREMENT_BOOLEAN_FIELDS = {"callback_requested"}
+_REQUIREMENT_STRING_LIST_FIELDS = {"amenities", "interested_property_ids"}
 
 
 def sanitize_enquiry_requirements(requirements: Any, *, log_invalid: bool = False) -> dict[str, Any]:
@@ -145,7 +160,9 @@ def sanitize_enquiry_requirements(requirements: Any, *, log_invalid: bool = Fals
             valid = isinstance(value, int) and not isinstance(value, bool)
         elif value is not None and key == "budget":
             valid = isinstance(value, (int, float)) and not isinstance(value, bool)
-        elif value is not None and key == "amenities":
+        elif value is not None and key in _REQUIREMENT_BOOLEAN_FIELDS:
+            valid = isinstance(value, bool)
+        elif value is not None and key in _REQUIREMENT_STRING_LIST_FIELDS:
             valid = isinstance(value, list) and all(isinstance(item, str) for item in value)
 
         if valid:

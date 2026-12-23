@@ -742,6 +742,7 @@ def test_returning_telegram_conversation_to_ai_clears_pending_flow_state(monkeyp
 def test_chat_does_not_import_crm_history_before_the_conversation_is_synced(monkeypatch, db):
     requested_paths = []
     monkeypatch.setattr(crm_integration, "_configuration", lambda: ("https://crm.example.com", "token"))
+    monkeypatch.setattr("backend.app.main.advance_sales_conversation", lambda *args: None)
 
     def fake_request(path, method, token, *args, **kwargs):
         requested_paths.append(path)

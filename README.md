@@ -1,6 +1,6 @@
 # Haven — AI Real Estate Enquiry Management Demo
 
-Haven is a full-stack real estate assistant. Gemini interprets customer messages, searches live ShinecoreX CRM listings, and writes a grounded response. The admin workspace reviews enquiries and conversation history.
+Haven is a full-stack real estate assistant. A stateful sales flow handles buyer/seller enquiries and callback handover; Gemini remains available for open-ended requests and existing agent tools. Property recommendations are grounded in live ShinecoreX CRM listings. The admin workspace reviews enquiries and conversation history.
 
 > Haven seeds 50 explicitly labeled illustrative properties for demonstration. Real CRM properties remain separate, authoritative records; the CRM database is never populated with demo listings.
 
@@ -11,6 +11,7 @@ Haven is a full-stack real estate assistant. Gemini interprets customer messages
 - Nine agent tools: requirement extraction, classification, listing search/details/comparison/availability, EMI estimate, enquiry save, and conversation history.
 - Unified search across Haven's labeled demo listings and active CRM inventory, with source labels and explicit CRM outage/missing-configuration reporting.
 - Chat welcome prompts, session-scoped chat history, and property visit requests for verified CRM listings.
+- Stateful buyer/seller conversations collect customer requirements, validate callback contact details, search live CRM inventory only, and hand callback requests to the CRM without claiming consultant availability is confirmed.
 - A separate property-search workspace using real unified inventory data: filters, sorting, grid/list display, comparison, browser-persisted saved/recent/search history, activity-based recommendations, and a mortgage EMI estimate.
 - React + Vite + Tailwind CSS + Lucide interface with chat, property cards, overview, enquiry/lead management and conversation transcript views.
 - Safe Markdown rendering for assistant messages and an admin-only, searchable database browser with SQLite-backed statistics, filters and pagination.
@@ -112,9 +113,11 @@ npm run build
 
 ## CRM integration
 
-The Agent combines its local demo inventory with CRM inventory from `GET /api/integrations/real-estate/properties`, syncs customer/conversation information through `PUT /api/integrations/real-estate/conversations/{conversation_id}`, and books through `POST /api/integrations/real-estate/conversations/{conversation_id}/site-visit-bookings`. The CRM upserts a lead and creates an idempotent site visit in its existing bookings table. CRM properties retain their CRM property ID; local properties store a source ID and property snapshot without creating a CRM inventory record. Both booking sources appear in the CRM Site Visits module, with status `Pending confirmation`; site visits do not reserve properties. Live-chat conversations also use a separate random customer token; only its SHA-256 hash is stored in CRM. CRM writes require the integration bearer token held on the Agent server; the browser receives neither this token nor the CRM JWT secret.
+The Agent combines its local demo inventory with CRM inventory from `GET /api/integrations/real-estate/properties`, syncs customer/conversation information through `PUT /api/integrations/real-estate/conversations/{conversation_id}`, requests callback handover through `POST /api/integrations/real-estate/conversations/{conversation_id}/handoff`, and books through `POST /api/integrations/real-estate/conversations/{conversation_id}/site-visit-bookings`. The CRM upserts a lead and creates an idempotent site visit in its existing bookings table. CRM properties retain their CRM property ID; local properties store a source ID and property snapshot without creating a CRM inventory record. Both booking sources appear in the CRM Site Visits module, with status `Pending confirmation`; site visits do not reserve properties. Live-chat conversations also use a separate random customer token; only its SHA-256 hash is stored in CRM. CRM writes require the integration bearer token held on the Agent server; the browser receives neither this token nor the CRM JWT secret.
 
 Customers can start the same booking flow from a live property card or by asking Haven to arrange a visit. Haven accepts conversational dates and times, interprets them in `Asia/Kolkata`, and displays an editable summary. A detected scheduling conflict asks for another time; if availability cannot be checked, the booking continues as `Pending Confirmation` with availability marked `Not Yet Verified`.
+
+The sales-enquiry flow stores customer intent, location and optional property preferences in the existing enquiry requirements. It filters recommendations to active CRM listings, and displays no local/demo properties in that flow. Callback times use the IANA timezone reported by the customer's browser; ambiguous dates or times are clarified before contact details are requested. After the customer validates a phone number and email, Haven syncs the enquiry and sends a summary to the CRM's existing employee notification/handoff flow. This is a callback request, not a confirmed appointment; an employee must check availability.
 
 Configure these values in the Real Estate hosting secret manager (do not put them in the frontend):
 

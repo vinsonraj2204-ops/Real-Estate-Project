@@ -1,0 +1,617 @@
+import re
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from sqlalchemy.orm import Session
+
+from .agent import search_inventory
+from .models import Enquiry
+
+_EMAIL_PATTERN = re.compile(
+    r"(?<![\w.+-])[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@"
+    r"[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?"
+    r"(?:\.[A-Z0-9](?:[A-Z0-9-]{0,61}[A-Z0-9])?)+(?![\w.-])",
+    re.IGNORECASE,
+)
+_PHONE_PATTERN = re.compile(r"(?<!\w)\+?\d(?:[\d\s().-]{6,}\d)(?!\w)")
+_MONTHS = {
+    "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
+    "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7,
+    "jul": 7, "august": 8, "aug": 8, "september": 9, "sept": 9, "sep": 9,
+    "october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12,
+    "dec": 12,
+}
+_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+@dataclass
+class SalesTurn:
+    message: str
+    properties: list[dict[str, Any]] = field(default_factory=list)
+    should_sync: bool = False
+    should_handoff: bool = False
+    retry_required: bool = False
+
+
+def _intent_from_text(text: str) -> tuple[str | None, str | None, str | None]:
+    if re.search(r"\b(?:sell|selling|seller|list my property|list my home)\b", text):
+        return "SELL", "seller", "sale"
+    if re.search(r"\b(?:rent|rental|tenant|lease)\b", text):
+        return "RENT", "tenant", "rent"
+    if re.search(r"\b(?:buy|buying|purchase|purchasing|buyer|invest|investor)\b", text):
+        return "BUY", "investor" if re.search(r"\b(?:invest|investor)\b", text) else "buyer", "sale"
+    return None, None, None
+
+
+def _extract_name(text: str, awaiting_name: bool) -> str | None:
+    match = re.search(
+        r"\b(?:my name is|name is|i am|i'm|this is|call me)\s+"
+        r"([\w][\w.'’\-]*(?:\s+[\w][\w.'’\-]*){0,3})",
+        text,
+        re.IGNORECASE,
+    )
+    candidate = match.group(1) if match else None
+    if candidate:
+        candidate = re.split(
+            r"\b(?:and i|i want|i'm looking|looking|buy|sell|rent|in|near|from)\b",
+            candidate,
+            maxsplit=1,
+            flags=re.IGNORECASE,
+        )[0]
+    elif awaiting_name and "@" not in text and not re.search(r"\d{7}", text):
+        candidate = re.split(
+            r"\b(?:and i|i want|buy|sell|rent|in|near|from)\b|[,;]",
+            text,
+            maxsplit=1,
+            flags=re.IGNORECASE,
+        )[0]
+    if not candidate:
+        return None
+    candidate = " ".join(candidate.strip(" \t\r\n.,!?").split())
+    if len(candidate) < 2 or len(candidate) > 100:
+        return None
+    if re.search(r"\b(?:looking|searching|interested|buying|selling|renting|property|home|house|apartment)\b", candidate, re.IGNORECASE):
+        return None
+    if _EMAIL_PATTERN.search(candidate) or _PHONE_PATTERN.search(candidate):
+        return None
+    return candidate
+
+
+def _extract_location(text: str, awaiting_location: bool) -> str | None:
+    match = re.search(
+        r"\b(?:in|near|around|at)\s+"
+        r"([A-Za-z][A-Za-z0-9 .'-]{1,70}?)"
+        r"(?=,|[.!?;]|$|\b(?:under|below|within|over|budget|price|with|having|"
+        r"and i|and my|with a|for a|for my)\b)",
+        text,
+        re.IGNORECASE,
+    )
+    candidate = match.group(1) if match else None
+    if candidate is None and awaiting_location:
+        candidate = text.strip()
+    if candidate is None:
+        return None
+    candidate = " ".join(candidate.strip(" \t\r\n.,!?;").split())
+    if not candidate or len(candidate) > 80:
+        return None
+    if re.search(r"@", candidate) or _PHONE_PATTERN.search(candidate):
+        return None
+    return candidate
+
+
+def _extract_property_preferences(text: str) -> dict[str, Any]:
+    values: dict[str, Any] = {}
+    normalized = text.casefold()
+    bhk = re.search(r"\b([1-9])\s*(?:bhk|bed(?:room)?s?)\b", normalized)
+    if bhk:
+        values["bhk"] = int(bhk.group(1))
+
+    property_types = (
+        (r"\b(?:apartment|flat)\b", "Apartment"),
+        (r"\b(?:villa)\b", "Villa"),
+        (r"\b(?:land|plot)\b", "Plot"),
+        (r"\b(?:independent house|house)\b", "House"),
+        (r"\bcommercial\b", "Commercial"),
+    )
+    for pattern, property_type in property_types:
+        if re.search(pattern, normalized):
+            values["property_type"] = property_type
+            break
+
+    budget = re.search(
+        r"(?:under|below|less than|up to|upto|within|budget(?: is)?|price(?: is)?|₹|rs\.?|inr)?\s*"
+        r"([0-9]+(?:[.,][0-9]+)?)\s*(lakh|lakhs|lac|lacs|crore|crores|cr)\b",
+        normalized,
+    )
+    if budget:
+        amount = float(budget.group(1).replace(",", ""))
+        unit = budget.group(2)
+        values["budget"] = amount * (10_000_000 if unit.startswith(("c", "cr")) else 100_000)
+        values["budget_currency"] = "INR"
+    return values
+
+
+def _extract_contact(text: str, *, awaiting_phone: bool, awaiting_email: bool) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    email = _EMAIL_PATTERN.search(text)
+    if email:
+        candidate = email.group(0).strip().lower()
+        if len(candidate) <= 254:
+            result["email"] = candidate
+    elif "@" in text or (awaiting_email and text.strip()):
+        result["email_invalid"] = True
+
+    phone_matches = list(_PHONE_PATTERN.finditer(text))
+    phone_match = next(
+        (
+            match for match in phone_matches
+            if 8 <= len(re.sub(r"\D", "", match.group(0))) <= 15
+        ),
+        None,
+    )
+    phone_was_requested = awaiting_phone or bool(
+        re.search(r"\b(?:phone|mobile|telephone|contact number)\b", text, re.IGNORECASE)
+    )
+    if phone_match and (phone_was_requested or phone_match.group(0).lstrip().startswith("+")):
+        raw_phone = phone_match.group(0).strip()
+        digits = re.sub(r"\D", "", raw_phone)
+        if raw_phone.lstrip().startswith("+") and 8 <= len(digits) <= 15 and not digits.startswith("0"):
+            result["phone"] = f"+{digits}"
+        else:
+            result["phone_invalid"] = True
+    elif phone_was_requested and awaiting_phone:
+        result["phone_invalid"] = True
+    return result
+
+
+def _parse_date(text: str, local_now: datetime) -> tuple[date | None, str | None]:
+    normalized = text.casefold()
+    today = local_now.date()
+    if re.search(r"\bday after tomorrow\b", normalized):
+        return today + timedelta(days=2), None
+    if re.search(r"\btomorrow\b", normalized):
+        return today + timedelta(days=1), None
+    if re.search(r"\btoday\b", normalized):
+        return today, None
+
+    iso = re.search(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b", normalized)
+    if iso:
+        try:
+            return date(int(iso.group(1)), int(iso.group(2)), int(iso.group(3))), None
+        except ValueError:
+            return None, "That date does not exist. Which upcoming date would you prefer?"
+
+    numeric = re.search(r"\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{4}))?\b", normalized)
+    if numeric:
+        first, second = int(numeric.group(1)), int(numeric.group(2))
+        year = int(numeric.group(3) or today.year)
+        if first <= 12 and second <= 12 and first != second:
+            return None, f"Could you clarify whether {numeric.group(0)} means {first}/{second} or {second}/{first}?"
+        day, month = (first, second) if first > 12 else (second, first)
+        try:
+            value = date(year, month, day)
+        except ValueError:
+            return None, "That date does not exist. Which upcoming date would you prefer?"
+        if not numeric.group(3) and value < today:
+            value = date(year + 1, month, day)
+        return value, None
+
+    month_pattern = "|".join(sorted(_MONTHS, key=len, reverse=True))
+    named = re.search(
+        rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s+({month_pattern})(?:,?\s+(20\d{{2}}))?\b",
+        normalized,
+    )
+    if not named:
+        named = re.search(
+            rf"\b({month_pattern})\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+(20\d{{2}}))?\b",
+            normalized,
+        )
+        day = int(named.group(2)) if named else 0
+        month = _MONTHS[named.group(1)] if named else 0
+        year = int(named.group(3)) if named and named.group(3) else today.year
+        explicit_year = bool(named and named.group(3))
+    else:
+        day = int(named.group(1))
+        month = _MONTHS[named.group(2)]
+        year = int(named.group(3)) if named.group(3) else today.year
+        explicit_year = bool(named.group(3))
+    if named:
+        try:
+            value = date(year, month, day)
+        except ValueError:
+            return None, "That date does not exist. Which upcoming date would you prefer?"
+        if value < today and not explicit_year:
+            try:
+                value = date(year + 1, month, day)
+            except ValueError:
+                return None, "That date does not exist. Which upcoming date would you prefer?"
+        return value, None
+
+    weekday = re.search(r"\b(next|coming|this)?\s*(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b", normalized)
+    if weekday:
+        target = _WEEKDAYS.index(weekday.group(2))
+        offset = (target - today.weekday()) % 7
+        if offset == 0 and weekday.group(1) != "this":
+            offset = 7
+        elif weekday.group(1) in {"next", "coming"} and offset < 7:
+            offset += 7
+        return today + timedelta(days=offset), None
+    return None, None
+
+
+def _parse_time(text: str) -> tuple[time | None, str | None]:
+    normalized = text.casefold()
+    if re.search(r"\b(?:noon|midday)\b", normalized):
+        return time(12, 0), None
+    if re.search(r"\bmidnight\b", normalized):
+        return time(0, 0), None
+
+    natural_period = re.search(
+        r"\b(\d{1,2})(?::([0-5]\d))?\s*(?:in the\s+)?(morning|afternoon|evening)\b",
+        normalized,
+    )
+    if natural_period:
+        hour = int(natural_period.group(1))
+        minute = int(natural_period.group(2) or 0)
+        if not 1 <= hour <= 12:
+            return None, "What specific time would you prefer?"
+        if natural_period.group(3) in {"afternoon", "evening"} and hour < 12:
+            hour += 12
+        if natural_period.group(3) == "morning" and hour == 12:
+            hour = 0
+        return time(hour, minute), None
+
+    twelve_hour = re.search(r"\b(\d{1,2})(?::([0-5]\d))?\s*(a\.?m\.?|p\.?m\.?)\b", normalized)
+    if twelve_hour:
+        hour = int(twelve_hour.group(1))
+        if not 1 <= hour <= 12:
+            return None, "What specific time would you prefer?"
+        hour = hour % 12 + (12 if twelve_hour.group(3).startswith("p") else 0)
+        return time(hour, int(twelve_hour.group(2) or 0)), None
+
+    twenty_four_hour = re.search(r"\b(?:at\s*)?([01]?\d|2[0-3]):([0-5]\d)\b", normalized)
+    if twenty_four_hour:
+        return time(int(twenty_four_hour.group(1)), int(twenty_four_hour.group(2))), None
+    if re.search(r"\b(?:morning|afternoon|evening)\b", normalized):
+        period = re.search(r"\b(morning|afternoon|evening)\b", normalized).group(1)
+        return None, f"What specific time in the {period} would suit you?"
+    if re.search(r"\b(?:at|around|about)\s+\d{1,2}\b", normalized):
+        return None, "Would you prefer AM or PM for that time?"
+    if re.fullmatch(r"\s*\d{1,2}\s*", normalized):
+        return None, "Would you prefer AM or PM for that time?"
+    return None, None
+
+
+def parse_callback_window(
+    text: str,
+    timezone_name: str,
+    *,
+    existing_date: str | None = None,
+    existing_time: str | None = None,
+    now: datetime | None = None,
+) -> dict[str, str | None]:
+    zone = ZoneInfo(timezone_name)
+    current = now or datetime.now(zone)
+    current = current.replace(tzinfo=zone) if current.tzinfo is None else current.astimezone(zone)
+    parsed_date, date_error = _parse_date(text, current)
+    parsed_time, time_error = _parse_time(text)
+    if date_error:
+        return {"date": None, "time": None, "at": None, "clarification": date_error}
+    if time_error:
+        return {"date": parsed_date.isoformat() if parsed_date else existing_date, "time": None, "at": None, "clarification": time_error}
+
+    if parsed_date is None and existing_date:
+        try:
+            parsed_date = date.fromisoformat(existing_date)
+        except ValueError:
+            parsed_date = None
+    if parsed_time is None and existing_time:
+        try:
+            parsed_time = time.fromisoformat(existing_time)
+        except ValueError:
+            parsed_time = None
+    if parsed_date is None:
+        return {"date": None, "time": parsed_time.strftime("%H:%M") if parsed_time else None, "at": None, "clarification": "What day would be convenient for our consultant to call?"}
+    if parsed_time is None:
+        return {"date": parsed_date.isoformat(), "time": None, "at": None, "clarification": "What specific time would be convenient for the callback?"}
+
+    local_callback = datetime.combine(parsed_date, parsed_time, tzinfo=zone)
+    if local_callback <= current:
+        return {"date": None, "time": None, "at": None, "clarification": "That time has already passed. What future date and time would be convenient?"}
+    return {
+        "date": parsed_date.isoformat(),
+        "time": parsed_time.strftime("%H:%M"),
+        "at": local_callback.astimezone(timezone.utc).isoformat(),
+        "clarification": None,
+    }
+
+
+def _looks_like_sales_request(text: str) -> bool:
+    intent, _, _ = _intent_from_text(text)
+    return bool(
+        intent
+        or re.search(r"\b(?:callback|call back|call me|consultant|property team|real person|human|speak to someone|talk to someone)\b", text, re.IGNORECASE)
+        or re.search(
+            r"\b(?:looking for|search(?:ing)? for|find|need|want)\b.{0,60}\b"
+            r"(?:property|properties|home|house|apartment|flat|villa|land|plot|3\s*bhk|2\s*bhk)\b",
+            text,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _format_requirements_summary(requirements: dict[str, Any]) -> str:
+    intent = requirements.get("customer_intent") or "PROPERTY"
+    location = requirements.get("location") or "location not provided"
+    parts = [f"{intent} enquiry for {location}"]
+    if requirements.get("property_type"):
+        parts.append(str(requirements["property_type"]))
+    if requirements.get("bhk"):
+        parts.append(f"{requirements['bhk']} BHK")
+    try:
+        budget = float(requirements.get("budget"))
+    except (TypeError, ValueError):
+        budget = 0
+    if budget:
+        parts.append(f"budget INR {budget:,.0f}")
+    interested_ids = requirements.get("interested_property_ids", [])
+    if interested_ids:
+        parts.append(f"interested CRM property IDs {', '.join(interested_ids)}")
+    if requirements.get("preferred_callback_at"):
+        parts.append(
+            "preferred callback "
+            f"{requirements.get('preferred_callback_date')} "
+            f"{requirements.get('preferred_callback_time')} "
+            f"({requirements.get('preferred_callback_timezone')})"
+        )
+    return "; ".join(parts)[:2000]
+
+
+def build_handoff_summary(enquiry: Enquiry) -> str:
+    requirements = dict(enquiry.requirements or {})
+    flow = requirements.get("sales_assistant") or {}
+    lines = [
+        "HAVEN consultant callback request",
+        f"Customer: {enquiry.customer_name or 'Not provided'}",
+        f"Phone: {enquiry.phone or 'Not provided'}",
+        f"Email: {enquiry.email or 'Not provided'}",
+        f"Location: {requirements.get('location') or 'Not provided'}",
+        f"Intent: {requirements.get('customer_intent') or 'Not provided'}",
+        f"Property: {requirements.get('property_type') or 'Not specified'}"
+        + (f", {requirements['bhk']} BHK" if requirements.get("bhk") else ""),
+        f"Budget (INR): {requirements.get('budget') or 'Not specified'}",
+        f"Interested CRM property IDs: {', '.join(requirements.get('interested_property_ids', [])) or 'Not specified'}",
+        f"Preferred callback: {requirements.get('preferred_callback_date') or 'Not specified'} "
+        f"{requirements.get('preferred_callback_time') or ''} "
+        f"({requirements.get('preferred_callback_timezone') or 'timezone not specified'})",
+    ]
+    if flow.get("customer_notes"):
+        lines.append(f"Customer context: {str(flow['customer_notes'])[:500]}")
+    return "\n".join(lines)[:4000]
+
+
+def advance_sales_conversation(
+    db: Session,
+    enquiry: Enquiry,
+    message: str,
+    timezone_name: str,
+    *,
+    now: datetime | None = None,
+) -> SalesTurn | None:
+    requirements = dict(enquiry.requirements or {})
+    flow = dict(requirements.get("sales_assistant") or {})
+    text = message.strip()
+    step = flow.get("step", "")
+    is_retry = step == "crm_retry"
+    active = flow.get("status") == "active" or is_retry
+    if not active and not _looks_like_sales_request(text):
+        return None
+    if flow.get("status") == "complete" and _looks_like_sales_request(text):
+        flow = {"status": "active", "step": "location"}
+        flow.pop("last_search_key", None)
+        step = "location"
+
+    requirements["customer_timezone"] = timezone_name
+    if enquiry.customer_name and not requirements.get("customer_name"):
+        requirements["customer_name"] = enquiry.customer_name
+
+    intent, customer_type, transaction_type = _intent_from_text(text)
+    if intent:
+        requirements["customer_intent"] = intent
+        requirements["customer_type"] = customer_type
+        requirements["transaction_type"] = transaction_type
+
+    name = _extract_name(text, step == "name")
+    if name:
+        requirements["customer_name"] = name
+        enquiry.customer_name = name
+
+    location = _extract_location(text, step == "location")
+    if location:
+        requirements["location"] = location
+
+    requirements.update(_extract_property_preferences(text))
+    contact = _extract_contact(text, awaiting_phone=step == "phone", awaiting_email=step == "email")
+    phone_invalid = bool(contact.pop("phone_invalid", False))
+    email_invalid = bool(contact.pop("email_invalid", False))
+    requirements.update(contact)
+    if contact.get("phone"):
+        enquiry.phone = contact["phone"]
+    if contact.get("email"):
+        enquiry.email = contact["email"]
+
+    for property_ref in requirements.get("recommended_property_refs", []):
+        if property_ref and property_ref.casefold() in text.casefold():
+            property_id = property_ref.split(":", 1)[-1]
+            interested = list(requirements.get("interested_property_ids", []))
+            if property_id not in interested:
+                interested.append(property_id)
+            requirements["interested_property_ids"] = interested
+            break
+
+    callback_asked = bool(re.search(
+        r"\b(?:callback|call back|call me|consultant|property team|real person|human|"
+        r"speak to someone|talk to someone|connect me with)\b",
+        text,
+        re.IGNORECASE,
+    ))
+    affirmative = bool(re.fullmatch(r"\s*(?:yes|yeah|yep|sure|please|yes please|that would be great)[.! ]*\s*", text, re.IGNORECASE))
+    negative = bool(re.fullmatch(r"\s*(?:no|no thanks|no thank you|not now|maybe later)[.! ]*\s*", text, re.IGNORECASE))
+    if callback_asked or (step == "consultant" and affirmative):
+        requirements["callback_requested"] = True
+    if step == "consultant" and affirmative:
+        interested_ids = list(requirements.get("interested_property_ids", []))
+        for property_id in requirements.get("recommended_property_ids", []):
+            if property_id not in interested_ids:
+                interested_ids.append(property_id)
+        if interested_ids:
+            requirements["interested_property_ids"] = interested_ids
+    if step == "consultant" and negative:
+        flow.update(status="complete", step="complete", crm_sync_status="pending")
+        requirements["sales_assistant"] = flow
+        enquiry.requirements = requirements
+        enquiry.category = "sales"
+        enquiry.summary = _format_requirements_summary(requirements)
+        return SalesTurn(
+            message="No problem. I'll keep your property preferences on file in this conversation.",
+            should_sync=True,
+        )
+
+    if is_retry:
+        retry_request = bool(re.search(r"\b(?:retry|try again|save|submit)\b", text, re.IGNORECASE)) or affirmative
+        if not retry_request:
+            return SalesTurn(
+                message="Your details are still here, but the CRM update has not succeeded yet. Would you like me to retry it?",
+                retry_required=True,
+            )
+        flow.update(status="active", step="crm_retry", crm_sync_status="pending")
+        requirements["sales_assistant"] = flow
+        enquiry.requirements = requirements
+        return SalesTurn(
+            message="I’m retrying the CRM update now.",
+            should_sync=True,
+            should_handoff=bool(requirements.get("callback_requested")),
+        )
+
+    callback_time_supplied = bool(re.search(
+        r"\b(?:today|tomorrow|day after tomorrow|monday|tuesday|wednesday|thursday|friday|"
+        r"saturday|sunday|january|february|march|april|may|june|july|august|september|"
+        r"october|november|december|20\d{2}-\d{1,2}-\d{1,2})\b|"
+        r"\b(?:at|around|about)\s+\d{1,2}\b|\d{1,2}:\d{2}|\b\d{1,2}\s*(?:a\.?m\.?|p\.?m\.?)\b",
+        text,
+        re.IGNORECASE,
+    ))
+    if requirements.get("callback_requested") and (step == "callback_time" or callback_time_supplied):
+        callback = parse_callback_window(
+            text,
+            timezone_name,
+            existing_date=requirements.get("preferred_callback_date"),
+            existing_time=requirements.get("preferred_callback_time"),
+            now=now,
+        )
+        if callback["date"]:
+            requirements["preferred_callback_date"] = callback["date"]
+        if callback["time"]:
+            requirements["preferred_callback_time"] = callback["time"]
+        if callback["at"]:
+            requirements["preferred_callback_at"] = callback["at"]
+        if callback["clarification"]:
+            flow.update(status="active", step="callback_time")
+            requirements["sales_assistant"] = flow
+            enquiry.requirements = requirements
+            return SalesTurn(message=str(callback["clarification"]))
+
+    properties: list[dict[str, Any]] = []
+    if not requirements.get("location"):
+        flow.update(status="active", step="location")
+        response = "Which area or city are you interested in?"
+    elif not requirements.get("customer_name"):
+        flow.update(status="active", step="name")
+        response = f"I'd be happy to help in {requirements['location']}. What name should I use?"
+    elif not requirements.get("customer_intent"):
+        flow.update(status="active", step="intent")
+        response = f"Nice to meet you, {requirements['customer_name']}! Are you looking to buy, sell, or rent in {requirements['location']}?"
+    elif requirements.get("callback_requested") and not requirements.get("preferred_callback_at"):
+        flow.update(status="active", step="callback_time")
+        response = "What day and specific time would be convenient for our consultant to call?"
+    elif requirements.get("callback_requested") and not requirements.get("phone"):
+        flow.update(status="active", step="phone")
+        if phone_invalid:
+            response = "That phone number doesn't look valid. Please include the country code, for example +91 98765 43210."
+        else:
+            response = "What phone number should our consultant use? Please include the country code."
+    elif requirements.get("callback_requested") and not requirements.get("email"):
+        flow.update(status="active", step="email")
+        if email_invalid:
+            response = "That email address doesn't look valid. Please enter a valid email address."
+        else:
+            response = "What email address should we include with your enquiry?"
+    elif requirements.get("callback_requested"):
+        flow.update(status="complete", step="complete", crm_sync_status="pending")
+        response = "Thank you. I’m sending your enquiry and preferred callback window to our property team."
+        requirements["sales_assistant"] = flow
+        enquiry.requirements = requirements
+        enquiry.category = "sales"
+        enquiry.summary = _format_requirements_summary(requirements)
+        return SalesTurn(message=response, should_sync=True, should_handoff=True)
+    else:
+        intent = requirements.get("customer_intent")
+        if intent in {"BUY", "RENT"}:
+            filters = {
+                "location": requirements.get("location"),
+                "transaction_type": "rent" if intent == "RENT" else "sale",
+                "property_type": requirements.get("property_type"),
+                "bhk": requirements.get("bhk"),
+                "max_budget": requirements.get("budget"),
+            }
+            search_key = "|".join(str(filters[key] or "") for key in ("location", "transaction_type", "property_type", "bhk", "max_budget"))
+            if flow.get("last_search_key") != search_key:
+                inventory = search_inventory(db, filters, include_crm=True, include_demo=False)
+                properties = [
+                    item for item in inventory.get("properties", [])
+                    if item.get("source") == "crm" and item.get("demo_data") is not True
+                ]
+                flow["last_search_key"] = search_key
+                flow["inventory_status"] = inventory.get("crm_status")
+                requirements["recommended_property_ids"] = [
+                    str(item.get("property_id") or item.get("id"))
+                    for item in properties
+                    if item.get("property_id") or item.get("id")
+                ]
+                requirements["recommended_property_refs"] = [
+                    str(item.get("property_ref") or "")
+                    for item in properties
+                    if item.get("property_ref")
+                ]
+            else:
+                requirements["sales_assistant"] = flow
+                enquiry.requirements = requirements
+                return None
+
+            if inventory.get("crm_status") == "unavailable":
+                response = "I can't access live CRM listings right now. Would you like me to connect you with a property consultant?"
+            elif inventory.get("crm_status") == "not_configured":
+                response = "Live property listings aren't connected right now. Would you like me to connect you with a property consultant?"
+            elif properties:
+                response = f"I found {len(properties)} available CRM listing{'s' if len(properties) != 1 else ''} matching your requirements. Would you like me to connect you with a property consultant?"
+            else:
+                response = f"I couldn't find a matching available CRM property in {requirements['location']} right now. Would you like me to connect you with a property consultant?"
+        else:
+            response = f"I can connect you with a property consultant about selling in {requirements['location']}. Would you like me to arrange a callback?"
+        flow.update(status="active", step="consultant")
+
+    if requirements.get("customer_name"):
+        enquiry.customer_name = requirements["customer_name"]
+    if requirements.get("phone"):
+        enquiry.phone = requirements["phone"]
+    if requirements.get("email"):
+        enquiry.email = requirements["email"]
+    enquiry.category = "sales"
+    enquiry.summary = _format_requirements_summary(requirements)
+    requirements["sales_assistant"] = flow
+
+    enquiry.requirements = requirements
+
+    return SalesTurn(message=response, properties=properties)
