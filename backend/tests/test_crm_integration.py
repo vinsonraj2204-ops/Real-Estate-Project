@@ -32,6 +32,7 @@ from backend.app.main import (
     inbound_channel_message,
     poll_customer_chat_messages,
     property_details,
+    get_chat_site_visit_booking_availability,
     request_chat_site_visit_human_assistance,
     _import_employee_history,
 )
@@ -1819,6 +1820,56 @@ def test_crm_booking_uses_authenticated_conversation_integration_endpoint(monkey
     assert captured["token"] == "integration-token"
     assert captured["payload"] == payload
     assert captured["options"] == {"timeout": 20}
+
+
+def test_crm_booking_availability_uses_configured_public_endpoint(monkeypatch):
+    monkeypatch.setenv("CRM_API_URL", "https://crm.example.com")
+    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", "integration-token")
+    captured = {}
+
+    def request(path, method, token, payload=None, **options):
+        captured.update(path=path, method=method, token=token, payload=payload, options=options)
+        return {"available": False, "alternatives": ["2026-04-05T05:30:00Z"]}
+
+    monkeypatch.setattr(crm_integration, "_request", request)
+
+    result = crm_integration.check_crm_public_booking_availability(
+        "property / 1",
+        "CRM",
+        "2026-04-05T04:30:00Z",
+    )
+
+    parsed = urllib.parse.urlsplit(captured["path"])
+    assert parsed.path == "/api/public/site-visit-bookings/availability"
+    assert urllib.parse.parse_qs(parsed.query) == {
+        "propertyId": ["property / 1"],
+        "propertySource": ["CRM"],
+        "startsAt": ["2026-04-05T04:30:00Z"],
+    }
+    assert captured["method"] == "GET"
+    assert captured["token"] == "integration-token"
+    assert captured["payload"] is None
+    assert result == {"available": False, "alternatives": ["2026-04-05T05:30:00Z"]}
+
+
+def test_chat_booking_availability_proxy_returns_unavailable_when_crm_fails(monkeypatch):
+    def fail_availability(*_args):
+        raise crm_integration.CRMRequestError("Upstream unavailable.")
+
+    monkeypatch.setattr(
+        "backend.app.main.check_crm_public_booking_availability",
+        fail_availability,
+    )
+
+    with pytest.raises(HTTPException) as error:
+        get_chat_site_visit_booking_availability(
+            "property-1",
+            "CRM",
+            "2026-04-05T04:30:00Z",
+        )
+
+    assert error.value.status_code == 503
+    assert error.value.detail == "Site-visit availability is temporarily unavailable."
 
 
 def test_telegram_site_visit_lookup_and_cancellation_use_scoped_crm_routes(monkeypatch):

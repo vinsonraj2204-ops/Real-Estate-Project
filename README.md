@@ -42,12 +42,12 @@ Haven is a full-stack real estate assistant. A stateful sales flow handles buyer
    ```powershell
    cd frontend
    Copy-Item .env.example .env.development.local
-   # Set VITE_API_URL, VITE_CRM_API_URL, and leave the organization ID blank for the local CRM.
+   # Set VITE_API_URL and leave the organization ID blank for the local CRM.
    npm install
    npm run dev
    ```
 
-   The Real Estate AI Agent frontend runs at `http://localhost:5174`; ShinecoreX CRM runs independently at `http://localhost:5173`. `VITE_API_URL` points to the Agent API, while `VITE_CRM_API_URL` points to the CRM API base (`http://localhost:4000/api`). The root `.env` setting `CRM_API_URL` points the Agent backend to the CRM API origin (`http://localhost:4000`); `CRM_INTEGRATION_TOKEN` must match the backend-only CRM integration token. No organization ID is required by the new local CRM API. Restart Vite after changing frontend environment variables.
+   The Real Estate AI Agent frontend runs at `http://localhost:5174`; ShinecoreX CRM runs independently at `http://localhost:5173`. `VITE_API_URL` points to the Agent API. The Agent backend uses the root `.env` setting `CRM_API_URL` to reach the CRM API origin (`http://localhost:4000`); `CRM_INTEGRATION_TOKEN` must match the backend-only CRM integration token. Booking availability is checked through the Agent backend, so the CRM URL and integration token are never exposed in frontend configuration. No organization ID is required by the new local CRM API. Restart Vite after changing frontend environment variables.
 
 The CRM API CORS allowlist includes both frontend origins. Keep database credentials, the CRM JWT secret, and the CRM integration token in backend `.env` files only.
 

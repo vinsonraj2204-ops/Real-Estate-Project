@@ -437,6 +437,36 @@ def create_crm_public_booking(payload: dict, conversation_id: str) -> dict:
     )
 
 
+def check_crm_public_booking_availability(
+    property_id: str,
+    property_source: str,
+    starts_at: str,
+) -> dict:
+    configuration = _configuration()
+    if configuration is None:
+        raise CRMRequestError("CRM integration is unavailable.")
+    base_url, token = configuration
+    query = urllib.parse.urlencode({
+        "propertyId": property_id,
+        "propertySource": property_source,
+        "startsAt": starts_at,
+    })
+    result = _request(
+        f"{base_url}/api/public/site-visit-bookings/availability?{query}",
+        "GET",
+        token,
+    )
+    available = result.get("available")
+    alternatives = result.get("alternatives")
+    if (
+        not isinstance(available, bool)
+        or not isinstance(alternatives, list)
+        or not all(isinstance(item, str) for item in alternatives)
+    ):
+        raise CRMRequestError("CRM returned an invalid site-visit availability response.")
+    return {"available": available, "alternatives": alternatives}
+
+
 def get_crm_telegram_bot_username() -> dict:
     configuration = _configuration()
     if configuration is None:

@@ -24,13 +24,12 @@ const API_BASE = configuredApiBase
   : import.meta.env.DEV
     ? "http://localhost:8000"
     : "";
-const CRM_API_BASE = import.meta.env.VITE_CRM_API_URL?.trim().replace(/\/+$/, "") || "";
 const BOOKING_ORGANIZATION_ID = import.meta.env.VITE_PUBLIC_ORGANIZATION_ID?.trim() || "";
 const CHATBOT_NAME = "HAVEN";
 const TELEGRAM_USERNAME = "@SHINECOREX_CRM_BOT";
 const TELEGRAM_LINK = "https://t.me/SHINECOREX_CRM_BOT";
 const initialMessages = [
-  { role: "assistant", content: "Hi! Welcome to HAVEN Real Estate. How can I help you today?", properties: [] },
+  { role: "assistant", content: "Hi! I am from RE Firm. How can I help you today?", properties: [] },
 ];
 const suggestions = [
   "Find properties in Chennai",
@@ -127,25 +126,6 @@ function customerFacingError(message, fallback = "This request could not be comp
   return message;
 }
 
-async function crmRequest(path, options = {}) {
-  if (!CRM_API_BASE) throw new Error("Property booking is temporarily unavailable. Please try again later.");
-  const response = await fetch(`${CRM_API_BASE}${path}`, {
-    ...options,
-    headers: {
-      "Content-Type": "application/json",
-      ...options.headers,
-    },
-  });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok || !body.success) {
-    throw new Error(customerFacingError(
-      body.error?.message || `Request failed (${response.status}).`,
-      "Property booking is temporarily unavailable. Please try again later.",
-    ));
-  }
-  return body.data;
-}
-
 function chatStateValue(name, initialValue) {
   const state = readChatState();
   return state && state[name] !== undefined ? state[name] : initialValue;
@@ -176,6 +156,66 @@ function readChatHistory() {
   } catch {
     return [];
   }
+}
+
+function getListingsPresentation(status, counts, demoListingsEnabled) {
+  const liveCount = Number(counts.crm || 0);
+  const sampleCount = demoListingsEnabled ? Number(counts.demo || 0) : 0;
+  if (status === "loading") {
+    return {
+      badge: "CHECKING LISTINGS",
+      profile: "Checking property listings",
+      conversation: "Checking property inventory…",
+      tone: "is-checking",
+    };
+  }
+  if (status === "unavailable") {
+    return {
+      badge: "INVENTORY OFFLINE",
+      profile: "Live property inventory unavailable",
+      conversation: sampleCount
+        ? `Live inventory unavailable · ${sampleCount} sample listings`
+        : "Live property inventory unavailable",
+      tone: "is-unavailable",
+    };
+  }
+  if (status === "not_configured") {
+    return sampleCount
+      ? {
+        badge: "SAMPLE LISTINGS ONLY",
+        profile: `${sampleCount} sample listings · live inventory not configured`,
+        conversation: `Showing ${sampleCount} sample listings · live inventory not configured`,
+        tone: "is-unavailable",
+      }
+      : {
+        badge: "LIVE INVENTORY NOT SET",
+        profile: "Live property inventory not configured",
+        conversation: "Live property inventory is not configured",
+        tone: "is-unavailable",
+      };
+  }
+  if (liveCount > 0) {
+    return {
+      badge: "LIVE LISTINGS AVAILABLE",
+      profile: `${liveCount} live listing${liveCount === 1 ? "" : "s"} available`,
+      conversation: `Browsing ${liveCount} live listing${liveCount === 1 ? "" : "s"}`,
+      tone: "is-connected",
+    };
+  }
+  if (sampleCount > 0) {
+    return {
+      badge: "SAMPLE LISTINGS ONLY",
+      profile: `${sampleCount} sample listings · no live matches`,
+      conversation: `No live matches · ${sampleCount} sample listings`,
+      tone: "is-unavailable",
+    };
+  }
+  return {
+    badge: "NO LISTINGS",
+    profile: "No property listings currently available",
+    conversation: "No property listings currently available",
+    tone: "is-unavailable",
+  };
 }
 
 function listingLocation(property) {
@@ -323,6 +363,7 @@ async function request(path, options = {}, adminKey = "") {
 }
 
 function PropertyCard({ property, onViewDetails, onRequestVisit }) {
+  const isPlot = /\b(?:plot|land)\b/i.test(property.property_type || "");
   return (
     <article className="property-card">
       <div className="property-photo">
@@ -335,10 +376,12 @@ function PropertyCard({ property, onViewDetails, onRequestVisit }) {
       <div className="property-info">
         <div className="property-price">{money(property.price, property.transaction_type)}</div>
         <h3>{property.name}</h3>
-        <div className="property-type">{property.bhk || "—"} BHK {property.furnishing ? `${property.furnishing} ` : ""}{property.property_type}</div>
+        <div className="property-type">
+          {isPlot ? property.property_type : `${property.bhk || "—"} BHK ${property.furnishing ? `${property.furnishing} ` : ""}${property.property_type}`}
+        </div>
         <div className="property-location"><MapPin size={14} /> {listingLocation(property)}</div>
         <div className="property-specs">
-          <span><BedDouble size={15} /> {property.bhk || "—"} BHK</span>
+          {!isPlot && <span><BedDouble size={15} /> {property.bhk || "—"} BHK</span>}
           <span><Home size={15} /> {Number(property.square_feet || 0).toLocaleString("en-IN")} sqft</span>
           <span>{(property.amenities || []).slice(0, 3).join(" · ")}</span>
         </div>
@@ -439,7 +482,7 @@ function ChatBubble({
   return (
     <div className={`chat-row ${ownMessage ? "chat-row-own" : aiMessage ? "chat-row-ai" : "chat-row-customer"}`}>
       {!ownMessage && <div className="assistant-avatar small">{aiMessage ? <Sparkles size={15} /> : <Users size={15} />}</div>}
-      <div className={`chat-bubble ${ownMessage ? "employee-bubble" : aiMessage ? "ai-bubble" : "customer-bubble"} ${item.bookingConfirmation ? "chat-bubble-booking-confirmation" : ""}`}>
+      <div className={`chat-bubble ${ownMessage ? "employee-bubble" : aiMessage ? "ai-bubble" : "customer-bubble"} ${item.bookingConfirmation ? "chat-bubble-booking-confirmation" : ""} ${item.properties?.length ? "chat-bubble-with-properties" : ""}`}>
         {aiMessage && <span className="chat-ai-label">{CHATBOT_NAME}</span>}
         {item.role === "user" ? <div className="bubble-text">{item.content}</div> : <MarkdownMessage>{item.content}</MarkdownMessage>}
         {item.properties?.length > 0 && (
@@ -586,7 +629,6 @@ function App() {
   const [demoListingsEnabled, setDemoListingsEnabled] = useState(cachedInventory?.demoListingsEnabled === true);
   const [inventoryError, setInventoryError] = useState("");
   const [crmInventoryStatus, setCrmInventoryStatus] = useState("loading");
-  const [chatHistory, setChatHistory] = useState(readChatHistory);
   const [conversations, setConversations] = useState([]);
   const [selectedConversation, setSelectedConversation] = useState(null);
   const [history, setHistory] = useState([]);
@@ -614,7 +656,7 @@ function App() {
   const seenCustomerMessageIds = useRef(new Set(
     messages.map((message) => message.external_id).filter((id) => typeof id === "string"),
   ));
-  const chatHistoryRef = useRef(chatHistory);
+  const chatHistoryRef = useRef(readChatHistory());
   const inventoryRefresh = useRef(false);
   const bookingSubmission = useRef(false);
   const setMessages = useCallback((update) => {
@@ -756,7 +798,6 @@ function App() {
           ...chatHistoryRef.current.filter((item) => item.conversationId !== conversationId),
         ].slice(0, 20);
         chatHistoryRef.current = nextHistory;
-        setChatHistory(nextHistory);
         sessionStorage.setItem(CHAT_HISTORY_KEY, JSON.stringify(nextHistory));
       }
     } catch {
@@ -1047,18 +1088,6 @@ function App() {
     });
     if (namedMatches.length === 1) return namedMatches[0];
     if (namedMatches.length > 1) return null;
-    const explicitMatches = uniqueProperties.filter((property) => {
-      const location = normalize(property.location || property.locality);
-      const city = normalize(property.city);
-      const locationMatches = [location.split(" ")[0], city].filter((value) => value && value.length > 2)
-        .some((value) => text.includes(value));
-      const bhk = Number(property.bhk || property.bedrooms);
-      const mentionedBhk = text.match(/\b([1-9])\s*(?:bhk|bed(?:room)?s?)\b/i);
-      return locationMatches && (!mentionedBhk || bhk === Number(mentionedBhk[1]));
-    });
-    if (explicitMatches.length === 1) return explicitMatches[0];
-    if (explicitMatches.length > 1) return null;
-
     const mentionsListing = /\b(?:this|that|the)\s+(?:property|home|listing)\b/i.test(message);
     const latestPropertyMessage = [...messages].reverse().find((item) => item.role === "assistant" && item.properties?.length);
     const contextualProperties = (
@@ -1067,7 +1096,7 @@ function App() {
         : latestPropertyMessage?.properties || properties
     )
       .filter((property) => sourceOf(property) === "LOCAL_AI" || sourceOf(property) === "CRM");
-    return (mentionsListing || contextualProperties.length === 1) && contextualProperties.length === 1
+    return mentionsListing && contextualProperties.length === 1
       ? contextualProperties[0]
       : null;
   }
@@ -1080,15 +1109,14 @@ function App() {
       || (property.demo_data === true || property.source === "haven_demo" ? "LOCAL_AI" : "CRM");
     const sourcePropertyId = property.original_source_property_id || property.property_id || property.id;
     const query = new URLSearchParams({
-      organizationId: BOOKING_ORGANIZATION_ID,
-      propertyId: sourcePropertyId,
-      propertySource,
-      startsAt,
+      property_id: sourcePropertyId,
+      property_source: propertySource,
+      starts_at: startsAt,
     });
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), 5000);
     try {
-      const availability = await crmRequest(`/public/site-visit-bookings/availability?${query}`, {
+      const availability = await request(`/api/chat/site-visit-bookings/availability?${query}`, {
         signal: controller.signal,
       });
       if (availability.available === true) return { status: "available", alternatives: [] };
@@ -1109,10 +1137,6 @@ function App() {
   }
 
   async function startBookingFlow(property, initialAnswers = {}) {
-    if (!CRM_API_BASE) {
-      setError("Site-visit booking is temporarily unavailable. Please try again later.");
-      return;
-    }
     if (!property || !(property.original_source_property_id || property.property_id || property.id)) {
       setError("I couldn't identify that property. Please choose it again from the listings.");
       return;
@@ -1211,10 +1235,6 @@ function App() {
   async function requestSiteVisit(property) {
     if (sending) {
       setError("Please wait for the current HAVEN response before scheduling a visit.");
-      return;
-    }
-    if (!CRM_API_BASE) {
-      setError("Site-visit booking is temporarily unavailable. Please try again later.");
       return;
     }
     if (!(property.original_source_property_id || property.property_id || property.id)) {
@@ -1860,21 +1880,6 @@ function App() {
     setMessages(initialMessages);
   }
 
-  function openChatHistory(item) {
-    if (!item?.conversationId || !Array.isArray(item.messages)) return;
-    setInput("");
-    setError("");
-    setCrmRetry(false);
-    setSection("chat");
-    customerMessageCursor.current = null;
-    seenCustomerMessageIds.current = new Set(
-      item.messages.map((message) => message.external_id).filter((id) => typeof id === "string"),
-    );
-    setConversationId(item.conversationId);
-    setBookingFlow(item.bookingFlow || null);
-    setMessages(item.messages);
-  }
-
   function navigate(item) {
     setError("");
     if (item === "chat" || item === "search") {
@@ -1895,6 +1900,11 @@ function App() {
     properties: "Property Listings", conversations: "AI Conversations",
     database: "Database",
   }[section];
+  const listingsPresentation = getListingsPresentation(
+    crmInventoryStatus,
+    inventoryCounts,
+    demoListingsEnabled,
+  );
   const isFreshChat = !conversationId && messages.length === 1 && messages[0]?.role === "assistant" && !bookingFlow;
   const activeBookingStep = bookingFlow?.status === "collecting" ? bookingFlow.step : null;
   const bookingInputTypes = {
@@ -1944,7 +1954,7 @@ function App() {
           </div>
           <div className="user-profile">
             <div className="profile-avatar">H</div>
-            <div className="profile-copy"><strong>HAVEN</strong><span>{crmInventoryStatus === "connected" ? "Property listings available" : crmInventoryStatus === "loading" ? "Checking property listings" : "Property listings temporarily unavailable"}</span></div>
+            <div className="profile-copy"><strong>HAVEN</strong><span>{listingsPresentation.profile}</span></div>
             <button aria-label="Workspace settings" onClick={() => { setAdminInput(""); setAdminModal(true); }}><ChevronDown size={16} /></button>
           </div>
         </div>
@@ -1955,7 +1965,7 @@ function App() {
         <header className="topbar">
           <div className="topbar-left"><button className="mobile-menu" onClick={() => setMobileNav(true)} aria-label="Open menu"><Menu size={19} /></button><span className="breadcrumb">Workspace</span><span className="crumb-slash">/</span><span className="breadcrumb-current">{activeSectionName}</span></div>
           <div className="topbar-right">
-            <span className={`demo-top-pill ${crmInventoryStatus === "connected" ? "is-connected" : crmInventoryStatus === "loading" ? "is-checking" : "is-unavailable"}`}><span />{crmInventoryStatus === "connected" ? "LISTINGS AVAILABLE" : crmInventoryStatus === "loading" ? "CHECKING LISTINGS" : "LISTINGS UNAVAILABLE"}</span>
+            <span className={`demo-top-pill ${listingsPresentation.tone}`}><span />{listingsPresentation.badge}</span>
             <div className="topbar-divider" />
             <div className="top-avatar">H</div>
           </div>
@@ -1971,11 +1981,17 @@ function App() {
                   <h1>Find your place.<br /><span>Start with a conversation.</span></h1>
                   <p>Tell me what matters most — I’ll search current property listings for you.</p>
                 </div>
-                <div className="assistant-status"><div className="assistant-avatar"><Sparkles size={20} /></div><div><strong>{CHATBOT_NAME}</strong><span><i /> Here to help</span></div><button className="icon-btn" aria-label="Start a new conversation" title="Start a new conversation" onClick={startNewChat}><Plus size={17} /></button></div>
+                <div className="assistant-status"><div className="assistant-avatar"><Sparkles size={20} /></div><div><strong>{CHATBOT_NAME}</strong><span><i /> Here to help</span></div></div>
               </div>
               <div className="chat-workspace">
                 <div className="conversation-panel">
-                  <div className="conversation-meta"><span><span className="live-dot" /> HAVEN</span><span>{crmInventoryStatus === "connected" ? "Searching available property listings" : crmInventoryStatus === "unavailable" || crmInventoryStatus === "not_configured" ? "Property listings are temporarily unavailable" : "Loading property listings…"}</span></div>
+                  <div className="conversation-meta">
+                    <span><span className="live-dot" /> HAVEN</span>
+                    <span>{listingsPresentation.conversation}</span>
+                    <button className="new-chat-button" type="button" onClick={startNewChat}>
+                      <Plus size={14} /> New chat
+                    </button>
+                  </div>
                   <div className="messages-viewport">
                     <div className="messages-area" ref={messagesArea} onScroll={handleMessagesScroll}>
                       {isFreshChat ? (
@@ -2051,7 +2067,7 @@ function App() {
                         {sending ? <LoaderCircle size={17} className="spin" /> : <Send size={17} />}
                       </button>
                     </form>
-                    {customerSessionStatus === "connected" && (
+                    {bookingFlow?.chatRequested && bookingFlow?.teamChatStatus === "WAITING_FOR_EMPLOYEE" && (
                       <div className="live-chat-status" role="status">
                         {customerChatError ? `Team chat temporarily unavailable: ${customerChatError}` : "Your request is with the property team. Replies will appear here."}
                       </div>
@@ -2061,43 +2077,13 @@ function App() {
                         Live chat with the property team is unavailable right now{customerChatError ? `: ${customerChatError}` : ""}. {CHATBOT_NAME} is still available.
                       </div>
                     )}
-                    <div className="composer-note"><LockKeyhole size={12} /> Your conversation is private <span>·</span> Current property listings</div>
+                    <div className="composer-note"><LockKeyhole size={12} /> Your conversation is private <span>·</span> {listingsPresentation.profile}</div>
                   </div>
                 </div>
-                <aside className="chat-side-panel">
-                  <div className="side-panel-title"><span>Recent chats</span><button aria-label="Start a new chat" title="Start a new chat" onClick={startNewChat}><Plus size={15} /></button></div>
-                  {chatHistory.length ? (
-                    <div className="chat-history-list">
-                      {chatHistory.map((item) => (
-                        <button
-                          className={`chat-history-item${item.conversationId === conversationId ? " active" : ""}`}
-                          key={item.conversationId}
-                          onClick={() => openChatHistory(item)}
-                          title={item.title}
-                        >
-                          <MessageCircle size={14} />
-                          <span><strong>{item.title || "Property search"}</strong><small>{timeLabel(item.updatedAt)}</small></span>
-                        </button>
-                      ))}
-                    </div>
-                  ) : <p className="side-panel-description">Your conversations in this browser will appear here.</p>}
-                  <div className="side-panel-title inventory-side-title"><span>Property inventory</span><button aria-label="Refresh property inventory" title="Refresh property inventory" onClick={loadInventory}><LoaderCircle size={15} /></button></div>
-                  <p className="side-panel-description">{inventoryCounts.demo} illustrative sample listings{demoListingsEnabled ? "" : " (not shown)"} · {inventoryCounts.crm} available listings.</p>
-                  {inventoryError && <p className="chat-error" role="alert">{inventoryError}</p>}
-                  <div className="side-listings">
-                    {properties.slice(0, 3).map((property) => (
-                      <button className="side-listing" key={property.property_ref || property.id} onClick={() => sendMessage(`Tell me more about ${property.name}, listing ${property.property_ref || property.id}`)}>
-                        {property.image_url ? <img src={property.image_url} alt="" /> : <span className="property-image-placeholder"><Building2 size={20} /></span>}
-                        <span className="side-listing-copy"><strong>{property.name}</strong><span><MapPin size={12} /> {listingLocation(property)}</span><b>{money(property.price, property.transaction_type)}</b></span>
-                        <ArrowUpRight size={14} className="side-arrow" />
-                      </button>
-                    ))}
-                  </div>
-                  {inventoryTotal === 0 && !inventoryError && <p className="side-panel-description">No matching listings are currently available.</p>}
-                  <div className="inventory-note"><span className="inventory-icon"><Building2 size={15} /></span><span><strong>{inventoryTotal} total properties</strong><small>{inventoryCounts.demo} sample{demoListingsEnabled ? "" : " (not shown)"} · {inventoryCounts.crm} available</small></span><ArrowUpRight size={14} /></div>
+              </div>
+              <div className="chat-support-cards">
                   <TelegramConnectionCard compact />
                   <div className="concierge-note"><div className="concierge-icon"><Sparkles size={15} /></div><div><strong>A better search, together.</strong><p>Share your budget, ideal location, and what you need in a home. HAVEN will take it from there.</p></div></div>
-                </aside>
               </div>
             </section>
           )}

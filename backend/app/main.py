@@ -33,6 +33,7 @@ from .crm_integration import (
     CUSTOMER_SESSION_TOKEN_PATTERN,
     CRMRequestError,
     cancel_crm_site_visit,
+    check_crm_public_booking_availability,
     create_crm_public_booking,
     get_crm_booking_human_chat_status,
     get_crm_customer_messages,
@@ -2338,7 +2339,9 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
             "conversation_id": conversation_id,
             "message": sales_turn.message,
             "properties": sales_turn.properties,
-            "demo_data": False,
+            "demo_data": bool(sales_turn.properties) and all(
+                item.get("demo_data") is True for item in sales_turn.properties
+            ),
             "control": (
                 "human" if reply_control.get("mode") == "human"
                 else "waiting" if reply_control.get("waiting_for_employee")
@@ -3066,6 +3069,25 @@ def create_chat_site_visit_booking(
     queue_conversation_sync(db, conversation, enquiry, [confirmation_message])
     db.commit()
     return {"conversation_id": payload.conversation_id, "booking": booking, "message": confirmation}
+
+
+@app.get("/api/chat/site-visit-bookings/availability")
+def get_chat_site_visit_booking_availability(
+    property_id: str = Query(min_length=1, max_length=100),
+    property_source: Literal["LOCAL_AI", "CRM"] = Query(default="CRM"),
+    starts_at: str = Query(min_length=1, max_length=40),
+) -> dict:
+    try:
+        return check_crm_public_booking_availability(
+            property_id,
+            property_source,
+            starts_at,
+        )
+    except CRMRequestError as error:
+        raise HTTPException(
+            status_code=503,
+            detail="Site-visit availability is temporarily unavailable.",
+        ) from error
 
 
 @app.post("/api/chat/site-visit-bookings/request-human-chat")
