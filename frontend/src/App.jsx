@@ -26,6 +26,7 @@ const API_BASE = configuredApiBase
     : "";
 const BOOKING_ORGANIZATION_ID = import.meta.env.VITE_PUBLIC_ORGANIZATION_ID?.trim() || "";
 const CHATBOT_NAME = "HAVEN";
+const CHAT_WELCOME_MESSAGE = "Hi, I am from HAVEN Real Estate. How can I help you today?";
 const TELEGRAM_USERNAME = "@SHINECOREX_CRM_BOT";
 const TELEGRAM_LINK = "https://t.me/SHINECOREX_CRM_BOT";
 const initialMessages = [];
@@ -497,7 +498,7 @@ function ChatBubble({
         {item.role === "user" ? <div className="bubble-text">{item.content}</div> : <MarkdownMessage>{item.content}</MarkdownMessage>}
         {item.properties?.length > 0 && (
           <div className="chat-property-list">
-            {item.properties.map((property) => <PropertyCard key={property.property_ref || `${property.source || "listing"}:${property.property_id || property.id}`} property={property} onViewDetails={onViewDetails} onRequestVisit={onRequestVisit} />)}
+            {item.properties.map((property) => <PropertyCard key={property.property_ref || `${property.source || "listing"}:${property.property_id || property.id}`} property={property} onViewDetails={onViewDetails} onRequestVisit={item.showSiteVisitAction ? onRequestVisit : undefined} />)}
           </div>
         )}
         {item.bookingSummary && (
@@ -619,6 +620,7 @@ function App() {
   const [newMessageCount, setNewMessageCount] = useState(0);
   const [conversationId, setConversationId] = useState(() => chatStateValue("conversationId", null));
   const [bookingFlow, setBookingFlow] = useState(() => chatStateValue("bookingFlow", null));
+  const [customerContext, setCustomerContext] = useState(() => chatStateValue("customerContext", {}));
   const [bookingTimeLeft, setBookingTimeLeft] = useState(null);
   const [customerSessionStatus, setCustomerSessionStatus] = useState(null);
   const [customerChatError, setCustomerChatError] = useState("");
@@ -794,7 +796,7 @@ function App() {
 
   useEffect(() => {
     try {
-      sessionStorage.setItem(CHAT_STATE_KEY, JSON.stringify({ messages, conversationId, bookingFlow }));
+      sessionStorage.setItem(CHAT_STATE_KEY, JSON.stringify({ messages, conversationId, bookingFlow, customerContext }));
       if (conversationId && messages.some((message) => message.role === "user")) {
         const firstUserMessage = messages.find((message) => message.role === "user");
         const nextHistory = [
@@ -804,6 +806,7 @@ function App() {
             updatedAt: new Date().toISOString(),
             messages,
             bookingFlow,
+            customerContext,
           },
           ...chatHistoryRef.current.filter((item) => item.conversationId !== conversationId),
         ].slice(0, 20);
@@ -813,7 +816,7 @@ function App() {
     } catch {
       setError("This browser cannot preserve this conversation after a refresh. Continue without refreshing.");
     }
-  }, [messages, conversationId, bookingFlow]);
+  }, [messages, conversationId, bookingFlow, customerContext]);
 
   useEffect(() => {
     if (!conversationId) return;
@@ -978,10 +981,18 @@ function App() {
       return handleBookingFollowUp(content);
     }
     const bookingIntent = options.startBooking !== false && isSiteVisitIntent(content);
+    const firstTurn = !conversationId && !bookingFlow;
     setInput("");
     setError("");
     forceChatScroll.current = true;
-    setMessages((old) => [...old, { role: "user", content }]);
+    setMessages((old) => [
+      ...(firstTurn && !old.some((item) => (
+        item.role === "assistant" && item.content === CHAT_WELCOME_MESSAGE
+      ))
+        ? [{ role: "assistant", content: CHAT_WELCOME_MESSAGE }]
+        : []),
+      { role: "user", content },
+    ]);
     setSending(true);
     try {
       const customerSessionToken = conversationId
@@ -995,6 +1006,7 @@ function App() {
             conversation_id: conversationId,
             message: content,
             customer_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata",
+            greeting_shown: firstTurn,
             ...(customerSessionToken ? { customer_session_token: customerSessionToken } : {}),
           }),
         });
@@ -1008,10 +1020,20 @@ function App() {
           body: JSON.stringify({
             message: content,
             customer_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata",
+            greeting_shown: firstTurn,
           }),
         });
       }
       setConversationId(result.conversation_id);
+      const receivedContext = result.customer_context && typeof result.customer_context === "object"
+        ? Object.fromEntries(
+          Object.entries(result.customer_context)
+            .filter(([, value]) => typeof value === "string" && value.trim()),
+        )
+        : {};
+      const nextCustomerContext = { ...customerContext, ...receivedContext };
+      setCustomerContext(nextCustomerContext);
+      result.customer_context = nextCustomerContext;
       setCrmRetry(result.crm_sync_status === "retry_required" || result.retry_available === true);
       if (result.customer_session_token) {
         sessionStorage.setItem(customerSessionKey(result.conversation_id), result.customer_session_token);
@@ -1024,21 +1046,39 @@ function App() {
       const responseProperties = result.properties || [];
       const hasBookableProperties = responseProperties.length > 0;
       const bookingProperty = bookingIntent ? resolveBookingProperty(content, responseProperties) : null;
-      const selectionPrompt = bookingIntent
+      const allowSiteVisitAction = bookingIntent || result.allow_site_visit_action === true;
+      const selectionPrompt = allowSiteVisitAction
         && hasBookableProperties
         && !/which property would you like to visit/i.test(result.message)
         && !bookingProperty
         ? "\n\nWhich property would you like to visit? Select a listing below to continue."
         : "";
-      setMessages((old) => [...old, {
-        role: result.response_role || (result.control === "human" ? "employee" : "assistant"),
-        content: `${result.message}${selectionPrompt}`,
-        properties: responseProperties,
-      }]);
+      if (!result.suppress_response && options.suppressChatResponse !== true) {
+        setMessages((old) => [
+          ...old,
+          {
+            role: result.response_role || (result.control === "human" ? "employee" : "assistant"),
+            content: `${result.message}${selectionPrompt}`,
+            properties: responseProperties,
+            showSiteVisitAction: allowSiteVisitAction,
+          },
+          ...(result.followup_message
+            ? [{
+              role: result.response_role || "assistant",
+              content: result.followup_message,
+              properties: [],
+            }]
+            : []),
+        ]);
+      }
       if (bookingIntent) {
         if (bookingProperty) {
-          await startBookingFlow(bookingProperty, parseBookingAnswers(content, bookingProperty));
-        } else {
+          await startBookingFlow(
+            bookingProperty,
+            parseBookingAnswers(content, bookingProperty),
+            nextCustomerContext,
+          );
+        } else if (hasBookableProperties) {
           setMessages((old) => [...old, {
             role: "assistant",
             content: "I'd be happy to arrange a visit. Please choose the property you'd like to see from the listings above.",
@@ -1146,7 +1186,7 @@ function App() {
     }
   }
 
-  async function startBookingFlow(property, initialAnswers = {}) {
+  async function startBookingFlow(property, initialAnswers = {}, customerInfo = customerContext) {
     if (!property || !(property.original_source_property_id || property.property_id || property.id)) {
       setError("I couldn't identify that property. Please choose it again from the listings.");
       return;
@@ -1162,7 +1202,12 @@ function App() {
       original_source_property_id: sourcePropertyId,
       property_id: propertySource === "CRM" ? sourcePropertyId : null,
     };
-    const answers = { ...initialAnswers };
+    const answers = {
+      name: customerInfo.name || "",
+      phone: customerInfo.phone || "",
+      email: customerInfo.email || "",
+      ...initialAnswers,
+    };
     const dateClarification = answers.dateClarification;
     const timeClarification = answers.timeClarification;
     delete answers.dateClarification;
@@ -1198,9 +1243,7 @@ function App() {
     }
     const greeting = {
       role: "assistant",
-      content: answers.name
-        ? `Nice to meet you, ${answers.name.split(" ")[0]}! I'd be happy to arrange a site visit to ${property.name || "this property"}.`
-        : `Great choice! I'd be happy to arrange a site visit to ${property.name || "this property"}.`,
+      content: `Great choice! You would like to schedule a site visit for ${property.name || "this property"} in ${listingLocation(property)}.`,
     };
     const prompt = nextField
       ? {
@@ -1251,17 +1294,21 @@ function App() {
       setError("I couldn't identify that property. Please choose it again from the listings.");
       return;
     }
-    let activeConversationId = conversationId;
-    if (!activeConversationId) {
-      setSection("chat");
-      const result = await sendMessage(
-        `I would like to schedule a site visit for ${property.name || "this property"}.`,
-        { startBooking: false },
-      );
-      activeConversationId = result?.conversation_id || null;
-      if (!activeConversationId) return;
+    setSection("chat");
+    const result = await sendMessage(
+      `I would like to schedule a site visit for ${property.name || "this property"}.`,
+      {
+        startBooking: false,
+        skipBookingFollowUp: true,
+        suppressChatResponse: true,
+      },
+    );
+    if (!result) return;
+    if (result.control === "human" || result.control === "waiting") {
+      setError("This conversation is with the property team. Please continue with them to arrange the visit.");
+      return;
     }
-    await startBookingFlow(property);
+    await startBookingFlow(property, {}, result.customer_context || customerContext);
   }
 
   const bookingCustomerName = bookingFlow?.answers?.name;
@@ -1882,6 +1929,7 @@ function App() {
     seenCustomerMessageIds.current.clear();
     setConversationId(null);
     setBookingFlow(null);
+    setCustomerContext({});
     setBookingTimeLeft(null);
     setCustomerSessionStatus(null);
     setCustomerChatError("");
@@ -2008,6 +2056,7 @@ function App() {
                         <div className="chat-welcome">
                           <div className="chat-welcome-mark"><Sparkles size={27} /></div>
                           <div className="chat-welcome-kicker">HAVEN · YOUR PROPERTY CONCIERGE</div>
+                          <p className="chat-welcome-greeting">{CHAT_WELCOME_MESSAGE}</p>
                           <h2>Let&apos;s find your perfect home.</h2>
                           <p>Tell HAVEN what you&apos;re looking for. Discover properties, explore locations and find a home that matches your lifestyle and budget.</p>
                           <div className="chat-welcome-prompts">

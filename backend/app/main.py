@@ -182,6 +182,7 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     customer_session_token: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{43}$")
     customer_timezone: str = Field(default="Asia/Kolkata", min_length=1, max_length=80)
+    greeting_shown: bool = False
 
     @field_validator("customer_timezone")
     @classmethod
@@ -250,6 +251,15 @@ class ChatBookingCreateRequest(BaseModel):
     starts_at: str = Field(min_length=1, max_length=40)
     timezone: str = Field(min_length=1, max_length=100)
     transcript: list[BookingTranscriptMessage] = Field(default_factory=list, max_length=100)
+
+
+def _chat_customer_context(enquiry: Enquiry) -> dict[str, str | None]:
+    requirements = enquiry.requirements or {}
+    return {
+        "name": enquiry.customer_name or requirements.get("customer_name"),
+        "phone": enquiry.phone or requirements.get("phone"),
+        "email": enquiry.email or requirements.get("email"),
+    }
 
 
 class ChatBookingHumanRequest(BaseModel):
@@ -2214,6 +2224,17 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
         .where(ChatMessage.conversation_id == conversation_id)
         .limit(1)
     ) is not None
+    opening_messages = []
+    if not has_prior_messages and payload.greeting_shown:
+        opening_greeting = ChatMessage(
+            conversation_id=conversation_id,
+            role="model",
+            content="Hi, I am from HAVEN Real Estate. How can I help you today?",
+            channel=conversation.channel or "live_chat",
+            created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        )
+        db.add(opening_greeting)
+        opening_messages.append(opening_greeting)
     user_message = ChatMessage(
         conversation_id=conversation_id,
         role="user",
@@ -2230,7 +2251,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
         enquiry = conversation.enquiry
     conversation.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
     db.flush()
-    queue_conversation_sync(db, conversation, enquiry, [user_message])
+    queue_conversation_sync(db, conversation, enquiry, [*opening_messages, user_message])
     db.commit()
     control_state = get_crm_conversation_state(db, conversation_id)
     if control_state["mode"] == "human":
@@ -2269,7 +2290,19 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
         payload.message,
         re.IGNORECASE,
     ):
-        answer = "Hi! I'm from RE Firm. How can I help you today?"
+        if payload.greeting_shown:
+            return {
+                "conversation_id": conversation_id,
+                "message": "",
+                "properties": [],
+                "demo_data": False,
+                "control": "ai",
+                "response_role": "assistant",
+                "suppress_response": True,
+                "customer_context": _chat_customer_context(enquiry),
+                **({"customer_session_token": issued_session_token} if issued_session_token else {}),
+            }
+        answer = "Hi, I am from HAVEN Real Estate. How can I help you today?"
         assistant_message = ChatMessage(
             conversation_id=conversation_id,
             role="model",
@@ -2289,6 +2322,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
             "demo_data": False,
             "control": "ai",
             "response_role": "assistant",
+            "customer_context": _chat_customer_context(enquiry),
             **({"customer_session_token": issued_session_token} if issued_session_token else {}),
         }
     if conversation.crm_linked:
@@ -2322,6 +2356,10 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                 flow = dict(requirements.get("sales_assistant") or {})
                 flow.update(status="active", step="crm_retry", crm_sync_status="failed")
                 requirements["sales_assistant"] = flow
+                if requirements.get("callback_requested"):
+                    callback_workflow = dict(requirements.get("callback_workflow") or {})
+                    callback_workflow["status"] = "RETRY_REQUIRED"
+                    requirements["callback_workflow"] = callback_workflow
                 enquiry.requirements = requirements
                 sales_turn.message = (
                     "I’ve kept your enquiry details in this conversation, but the property team "
@@ -2340,6 +2378,28 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                     crm_sync_status="saved",
                 )
                 requirements["sales_assistant"] = flow
+                if callback_requested:
+                    callback_workflow = dict(requirements.get("callback_workflow") or {})
+                    callback_workflow["status"] = "RECORDED"
+                    requirements["callback_workflow"] = callback_workflow
+                    requirements["callback_enquiry"] = {
+                        "status": "RECORDED",
+                        "source": conversation.channel or "live_chat",
+                        "conversation_id": conversation_id,
+                        "customer": {
+                            "name": enquiry.customer_name,
+                            "phone": enquiry.phone,
+                            "email": enquiry.email,
+                        },
+                        "location": requirements.get("location"),
+                        "intent": requirements.get("customer_intent"),
+                        "interested_property_ids": requirements.get("interested_property_ids", []),
+                        "interested_property_refs": requirements.get("interested_property_refs", []),
+                        "preferred_callback_date": requirements.get("preferred_callback_date"),
+                        "preferred_callback_time": requirements.get("preferred_callback_time"),
+                        "preferred_callback_at": requirements.get("preferred_callback_at"),
+                        "timezone": requirements.get("preferred_callback_timezone"),
+                    }
                 enquiry.requirements = requirements
                 enquiry.lead_status = "New"
                 crm_sync_status = "saved"
@@ -2356,8 +2416,8 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                     )
                 elif callback_requested:
                     sales_turn.message = (
-                        "Good to know, sir! My colleague will connect with you at your preferred time. "
-                        "Have a good day! Would you like to know anything else, sir?"
+                        f"Thank you, {customer_name}. It was nice connecting with you! "
+                        "My colleague will contact you at your preferred time. Have a great day!"
                     )
                 else:
                     sales_turn.message = (
@@ -2365,26 +2425,47 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                         "If you’d like a consultant to call, just let me know."
                     )
 
-        assistant_message = ChatMessage(
-            conversation_id=conversation_id,
-            role="model",
-            content=sales_turn.message,
-            channel=conversation.channel or "live_chat",
-            created_at=datetime.now(timezone.utc).replace(tzinfo=None),
-        )
-        db.add(assistant_message)
+        assistant_messages = []
+        if not sales_turn.suppress_response:
+            assistant_message = ChatMessage(
+                conversation_id=conversation_id,
+                role="model",
+                content=sales_turn.message,
+                channel=conversation.channel or "live_chat",
+                created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            )
+            db.add(assistant_message)
+            assistant_messages.append(assistant_message)
+        if sales_turn.followup_message:
+            assistant_followup = ChatMessage(
+                conversation_id=conversation_id,
+                role="model",
+                content=sales_turn.followup_message,
+                channel=conversation.channel or "live_chat",
+                created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+            )
+            db.add(assistant_followup)
+            assistant_messages.append(assistant_followup)
         conversation.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
         db.flush()
-        queue_conversation_sync(db, conversation, enquiry, [assistant_message])
+        if assistant_messages:
+            queue_conversation_sync(db, conversation, enquiry, assistant_messages)
         db.commit()
         return {
             "conversation_id": conversation_id,
             "message": sales_turn.message,
             "properties": sales_turn.properties,
+            **({"followup_message": sales_turn.followup_message} if sales_turn.followup_message else {}),
+            "allow_site_visit_action": bool(
+                ((enquiry.requirements or {}).get("site_visit_workflow") or {}).get("status")
+                in {"SEARCHING", "PROPERTY_SELECTED"}
+            ),
             "demo_data": bool(sales_turn.properties) and all(
                 item.get("demo_data") is True for item in sales_turn.properties
             ),
             "response_role": "assistant",
+            **({"suppress_response": True} if sales_turn.suppress_response else {}),
+            "customer_context": _chat_customer_context(enquiry),
             "control": (
                 "human" if reply_control.get("mode") == "human"
                 else "waiting" if reply_control.get("waiting_for_employee")
@@ -2440,6 +2521,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
         "properties": properties,
         "demo_data": bool(properties) and all(item.get("demo_data", True) for item in properties),
         "control": "human" if human_handoff else "waiting" if latest_control.get("waiting_for_employee") else "ai",
+        "customer_context": _chat_customer_context(enquiry),
         **({"customer_session_token": issued_session_token} if issued_session_token else {}),
     }
 
@@ -2899,8 +2981,31 @@ def create_chat_site_visit_booking(
     enquiry.phone = payload.phone.strip()
     enquiry.email = payload.customer_email.strip()
     enquiry.category = "site_visit"
+    requirements = dict(enquiry.requirements or {})
+    requirements.pop("site_visit_requested", None)
+    sales_flow_state = dict(requirements.get("sales_assistant") or {})
+    if requirements.get("callback_requested") and sales_flow_state.get("crm_sync_status") != "saved":
+        requirements["callback_workflow"] = {
+            **dict(requirements.get("callback_workflow") or {}),
+            "status": "PAUSED_BY_SITE_VISIT",
+            "preferred_callback_date": requirements.get("preferred_callback_date"),
+            "preferred_callback_time": requirements.get("preferred_callback_time"),
+            "preferred_callback_at": requirements.get("preferred_callback_at"),
+            "timezone": requirements.get("preferred_callback_timezone"),
+        }
+        for key in (
+            "callback_requested",
+            "callback_status",
+            "preferred_callback_date",
+            "preferred_callback_time",
+            "preferred_callback_at",
+            "preferred_callback_timezone",
+        ):
+            requirements.pop(key, None)
+    sales_flow_state.update(status="active", step="continue")
+    requirements["sales_assistant"] = sales_flow_state
     enquiry.requirements = {
-        **(enquiry.requirements or {}),
+        **requirements,
         "site_visit": {
             "property_id": payload.property_id,
             "property_source": payload.property_source,
@@ -3099,6 +3204,18 @@ def create_chat_site_visit_booking(
             "Would you like to know more about this property?\n\n"
             "I can help you with pricing, amenities, floor plans, nearby facilities and other property details."
         )
+    saved_requirements = dict(enquiry.requirements or {})
+    site_visit_workflow = dict(saved_requirements.get("site_visit_workflow") or {})
+    site_visit_workflow.update(
+        status="BOOKED",
+        property_id=payload.property_id,
+        property_source=payload.property_source,
+        booking_id=booking.get("id") or booking.get("reference"),
+        starts_at=payload.starts_at,
+        timezone=payload.timezone,
+    )
+    saved_requirements["site_visit_workflow"] = site_visit_workflow
+    enquiry.requirements = saved_requirements
     confirmation_message = ChatMessage(
         conversation_id=payload.conversation_id,
         role="model",

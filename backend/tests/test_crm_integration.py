@@ -273,6 +273,14 @@ def test_sync_payload_does_not_label_an_unidentified_agent_notice_as_an_employee
     assert [message["role"] for message in payload["messages"]] == ["assistant", "employee"]
 
 def test_local_property_booking_uses_verified_snapshot_and_null_crm_reference(monkeypatch, db):
+    enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == "integration-conversation"))
+    enquiry.requirements = {
+        **enquiry.requirements,
+        "callback_requested": True,
+        "preferred_callback_date": "2026-12-24",
+        "preferred_callback_time": "16:00",
+        "sales_assistant": {"status": "active", "step": "phone"},
+    }
     property_record = Property(
         id="CHN-001",
         name="Porur Garden Villa",
@@ -337,6 +345,9 @@ def test_local_property_booking_uses_verified_snapshot_and_null_crm_reference(mo
     assert captured["payload"]["property_source"] == "LOCAL_AI"
     assert captured["payload"]["original_source_property_id"] == "CHN-001"
     assert captured["payload"]["availability_status"] == "Not Yet Verified"
+    assert "callback_requested" not in enquiry.requirements
+    assert enquiry.requirements["callback_workflow"]["status"] == "PAUSED_BY_SITE_VISIT"
+    assert enquiry.requirements["site_visit_workflow"]["status"] == "BOOKED"
     assert captured["payload"]["property_snapshot"] == {
         "property_id": "CHN-001",
         "property_name": "Porur Garden Villa",
@@ -1124,9 +1135,79 @@ def test_chat_uses_the_approved_first_greeting_once(monkeypatch, db):
         db,
     )
 
-    assert greeting["message"] == "Hi! I'm from RE Firm. How can I help you today?"
+    assert greeting["message"] == "Hi, I am from HAVEN Real Estate. How can I help you today?"
     assert greeting["response_role"] == "assistant"
     assert followup["message"] == "Welcome back. What can I help you with?"
+
+
+def test_frontend_greeting_is_saved_once_and_suppresses_duplicate_reply(monkeypatch, db):
+    from backend.app import main
+
+    sync_batches = []
+    monkeypatch.setattr(
+        main,
+        "queue_conversation_sync",
+        lambda _db, _conversation, _enquiry, messages: sync_batches.append(messages) or 1,
+    )
+    monkeypatch.setattr(
+        main,
+        "get_crm_conversation_state",
+        lambda *_args: {"mode": "ai", "version": 1, "waiting_for_employee": False},
+    )
+
+    result = chat(ChatRequest(message="Hi", greeting_shown=True), db)
+    conversation_messages = db.scalars(
+        select(ChatMessage)
+        .where(ChatMessage.conversation_id == result["conversation_id"])
+        .order_by(ChatMessage.id)
+    ).all()
+
+    assert result["message"] == ""
+    assert result["suppress_response"] is True
+    assert [message.role for message in conversation_messages] == ["model", "user"]
+    assert conversation_messages[0].content == (
+        "Hi, I am from HAVEN Real Estate. How can I help you today?"
+    )
+    assert len(sync_batches[0]) == 2
+
+
+def test_sales_followup_is_a_separate_persisted_assistant_turn(monkeypatch, db):
+    from backend.app import main
+    from backend.app.sales_flow import SalesTurn
+
+    conversation = db.get(Conversation, "integration-conversation")
+    monkeypatch.setattr(main, "queue_conversation_sync", lambda *_args: 1)
+    monkeypatch.setattr(
+        main,
+        "get_crm_conversation_state",
+        lambda *_args: {"mode": "ai", "version": 1, "waiting_for_employee": False},
+    )
+    monkeypatch.setattr(
+        main,
+        "advance_sales_conversation",
+        lambda *_args: SalesTurn(
+            message="Here are some matching properties.",
+            properties=[{"property_id": "listing-1", "demo_data": False}],
+            followup_message="Would you like me to connect you with my colleague for a better understanding?",
+        ),
+    )
+
+    result = chat(ChatRequest(conversation_id=conversation.id, message="Find Porur homes"), db)
+    latest_messages = db.scalars(
+        select(ChatMessage)
+        .where(ChatMessage.conversation_id == conversation.id)
+        .order_by(ChatMessage.id.desc())
+        .limit(3)
+    ).all()
+
+    assert result["followup_message"] == (
+        "Would you like me to connect you with my colleague for a better understanding?"
+    )
+    assert [message.content for message in reversed(latest_messages)] == [
+        "Find Porur homes",
+        "Here are some matching properties.",
+        result["followup_message"],
+    ]
 
 
 @pytest.mark.parametrize("crm_available", [True, False])
@@ -1189,18 +1270,21 @@ def test_callback_confirmation_depends_on_existing_crm_sync_result(monkeypatch, 
     assert handoff_calls == []
     if crm_available:
         assert result["message"] == (
-            "Good to know, sir! My colleague will connect with you at your preferred time. "
-            "Have a good day! Would you like to know anything else, sir?"
+            "Thank you, Josh. It was nice connecting with you! My colleague will contact you "
+            "at your preferred time. Have a great day!"
         )
         assert result["crm_sync_status"] == "saved"
         assert result["control"] == "ai"
         assert enquiry.requirements["sales_assistant"]["step"] == "after_callback"
+        assert enquiry.requirements["callback_enquiry"]["status"] == "RECORDED"
+        assert enquiry.requirements["callback_enquiry"]["customer"]["phone"] == "+919876543210"
     else:
         assert "has not confirmed receipt" in result["message"]
         assert "My colleague will connect with you" not in result["message"]
         assert result["crm_sync_status"] == "retry_required"
         assert result["retry_available"] is True
         assert enquiry.requirements["sales_assistant"]["crm_sync_status"] == "failed"
+        assert "callback_enquiry" not in enquiry.requirements
 
 
 def test_channel_ingress_is_authenticated_and_idempotent(monkeypatch, db):
