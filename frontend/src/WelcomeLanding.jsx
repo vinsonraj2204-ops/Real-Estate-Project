@@ -67,10 +67,10 @@ export default function WelcomeLanding({
   return (
     <main className="welcome-page">
       <header className="welcome-header">
-        <a className="welcome-brand" href="/" aria-label="Haven home" onClick={closeMenu}>
+        <a className="welcome-brand" href="/" aria-label="HAVEN home" onClick={closeMenu}>
           <span className="welcome-brand-mark"><Home size={19} strokeWidth={2.2} /></span>
           <span className="welcome-brand-copy">
-            <strong>haven<span>.</span></strong>
+            <strong>HAVEN</strong>
             <small>PROPERTY, THOUGHTFULLY FOUND</small>
           </span>
         </a>
@@ -86,8 +86,8 @@ export default function WelcomeLanding({
         <nav className={`welcome-nav ${mobileMenuOpen ? "is-open" : ""}`} aria-label="Main navigation">
           <a href="/" onClick={closeMenu}>Home</a>
           <a href="/properties" onClick={closeMenu}>Explore Properties</a>
-          <a href="#about-haven" onClick={closeMenu}>About Haven</a>
-          <a href="/workspace" onClick={closeMenu}>AI Assistant</a>
+          <a href="#about-haven" onClick={closeMenu}>About HAVEN</a>
+          <a href="/workspace" onClick={closeMenu}>HAVEN</a>
           <a className="welcome-nav-cta" href="/workspace" onClick={closeMenu}>
             Get Started <ArrowRight size={15} />
           </a>
@@ -98,7 +98,7 @@ export default function WelcomeLanding({
         <div className="welcome-hero-copy">
           <span className="welcome-eyebrow"><Sparkles size={14} /> A more thoughtful way to find home</span>
           <h1 id="welcome-title">Find a Place That <span>Feels Like Home.</span></h1>
-          <p>Discover properties, explore neighbourhoods and find your perfect home with Haven AI — your intelligent real estate companion.</p>
+          <p>Discover properties, explore neighbourhoods and find your perfect home with HAVEN — your real estate companion.</p>
           <div className="welcome-hero-actions">
             <a className="welcome-button welcome-button-primary" href="/workspace">
               Get Started <ArrowRight size={16} />
@@ -109,7 +109,7 @@ export default function WelcomeLanding({
           </div>
           <div className="welcome-trust-row">
             <span><Check size={14} /> Live property discovery</span>
-            <span><Check size={14} /> Personalised with AI</span>
+            <span><Check size={14} /> Personalised property discovery</span>
           </div>
         </div>
         <div className="welcome-hero-visual">
@@ -156,19 +156,19 @@ export default function WelcomeLanding({
           <div>
             <span className="welcome-eyebrow">Thoughtfully selected</span>
             <h2 id="featured-title">Featured properties</h2>
-            <p className="welcome-section-description">A glimpse of the homes available through Haven’s connected inventory.</p>
+            <p className="welcome-section-description">A glimpse of the homes available through HAVEN.</p>
           </div>
           <a className="welcome-text-link" href="/properties">View property search <ArrowRight size={15} /></a>
         </div>
         <div className="welcome-inventory-status" role="status">
           <span className={`welcome-status-dot ${crmConnected ? "is-connected" : crmStatus === "unavailable" ? "is-unavailable" : ""}`} />
           {crmConnected
-            ? "Live ShinecoreX CRM connected"
+            ? "Property listings available"
             : crmStatus === "loading"
               ? "Connecting to property inventory…"
               : crmStatus === "unavailable"
                 ? "Property inventory temporarily unavailable"
-                : "ShinecoreX CRM is not configured"}
+                : "Property listings are temporarily unavailable"}
           <span className="welcome-inventory-counts">
             {inventoryCounts.crm} live{inventoryCounts.demo ? ` · ${inventoryCounts.demo} demo` : ""}
           </span>
@@ -186,7 +186,7 @@ export default function WelcomeLanding({
                       ? <img src={image} alt={property.name || property.title || "Property"} loading="lazy" />
                       : <div className="welcome-property-placeholder"><Building2 size={26} /><span>Image unavailable</span></div>}
                     <span className={`welcome-property-source ${isDemo ? "is-demo" : ""}`}>
-                      {isDemo ? "Haven demo" : "Live CRM"}
+                      {isDemo ? "Sample property" : "Available property"}
                     </span>
                   </div>
                   <div className="welcome-property-info">
@@ -213,10 +213,10 @@ export default function WelcomeLanding({
         <div className="welcome-assistant-copy">
           <span className="welcome-eyebrow">Meet your property companion</span>
           <h2 id="assistant-title">Your Property Search, Made Smarter.</h2>
-          <p>Meet Haven AI, your intelligent property assistant. Find matching homes, explore locations and schedule property visits through a natural conversation.</p>
+          <p>Meet HAVEN, your property companion. Find matching homes, explore locations and schedule property visits through a natural conversation.</p>
         </div>
         <a className="welcome-button welcome-button-primary" href="/workspace">
-          <MessageCircle size={16} /> Talk to Haven AI <ArrowRight size={15} />
+          <MessageCircle size={16} /> Chat with HAVEN <ArrowRight size={15} />
         </a>
       </section>
 

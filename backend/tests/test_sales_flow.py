@@ -51,7 +51,7 @@ def test_buyer_flow_collects_name_intent_and_searches_live_crm_only(db, monkeypa
         "property_ref": "crm:crm-porur-1",
         "source": "crm",
         "demo_data": False,
-        "name": "Porur CRM Apartment",
+        "name": "Porur Apartment",
         "location": "Porur",
     }
 
@@ -69,7 +69,7 @@ def test_buyer_flow_collects_name_intent_and_searches_live_crm_only(db, monkeypa
     turn = advance_sales_conversation(db, enquiry, "Looking to buy in Porur.", "Asia/Kolkata", now=now)
 
     assert turn.properties == [crm_property]
-    assert "1 available CRM listing" in turn.message
+    assert "1 available listing" in turn.message
     assert search_calls == [({
         "location": "Porur",
         "transaction_type": "sale",
@@ -164,9 +164,9 @@ def test_sell_request_offers_consultant_without_searching_inventory(db, monkeypa
 @pytest.mark.parametrize(
     ("crm_status", "expected_text"),
     [
-        ("connected", "couldn't find a matching available CRM property"),
-        ("unavailable", "can't access live CRM listings"),
-        ("not_configured", "aren't connected"),
+        ("connected", "couldn't find a matching available property"),
+        ("unavailable", "can't access current property listings"),
+        ("not_configured", "temporarily unavailable"),
     ],
 )
 def test_missing_or_unavailable_crm_inventory_never_returns_demo_properties(

@@ -86,7 +86,7 @@ function isDemo(property) {
 }
 
 function sourceLabel(property) {
-  return isDemo(property) ? "Haven demo" : "Live CRM";
+  return isDemo(property) ? "Sample property" : "Available property";
 }
 
 function money(value, transactionType = "sale") {
@@ -551,11 +551,11 @@ export default function PropertyWorkspace({
         <div>
           <div className="eyebrow">HAVEN PROPERTY WORKSPACE</div>
           <h1>{view}</h1>
-          <p>{demoListingsEnabled ? "Explore connected Haven demo and active ShinecoreX CRM inventory." : "Browse active ShinecoreX CRM inventory. Haven demo listings are disabled."}</p>
+          <p>{demoListingsEnabled ? "Explore illustrative samples and currently available property listings." : "Browse currently available property listings."}</p>
         </div>
         <div className="property-workspace-actions">
           <span className={`property-connection ${crmStatus}`}>
-            <i />{crmStatus === "connected" ? "CRM connected" : crmStatus === "loading" ? "Checking CRM" : "CRM unavailable"}
+            <i />{crmStatus === "connected" ? "Listings available" : crmStatus === "loading" ? "Checking listings" : "Listings unavailable"}
           </span>
           <button type="button" className="property-refresh" onClick={onRefresh}><RotateCcw size={15} />Refresh</button>
         </div>
@@ -572,15 +572,15 @@ export default function PropertyWorkspace({
       {persistenceError && <p className="property-workspace-warning" role="status">{persistenceError}</p>}
       {inventoryError && <p className="property-workspace-warning" role="status">
         {inventoryError} {demoListingsEnabled
-          ? `${inventoryCounts.demo} Haven demo listings returned by the API remain available.`
-          : "Haven demo listings are disabled; no substitute listings were shown."}
+          ? `${inventoryCounts.demo} illustrative samples remain available.`
+          : "No substitute listings were shown."}
       </p>}
 
       {view === "Property Search" && <>
         <div className="property-search-hero">
           <div className="eyebrow">UNIFIED PROPERTY INVENTORY</div>
           <h2>Find a property that fits your life.</h2>
-          <p>{inventoryCounts.demo || 0} Haven demo listings{demoListingsEnabled ? "" : " (not shown)"} · {inventoryCounts.crm || 0} live CRM listings</p>
+          <p>{inventoryCounts.demo || 0} illustrative samples{demoListingsEnabled ? "" : " (not shown)"} · {inventoryCounts.crm || 0} available listings</p>
           <form onSubmit={submitSearch} role="search">
             <Search size={18} />
             <input value={draftQuery} onChange={(event) => setDraftQuery(event.target.value)} placeholder="Search by location, property name, or keyword" aria-label="Search by location, property name, or keyword" />
@@ -652,7 +652,7 @@ export default function PropertyWorkspace({
           title={inventory.length ? "No properties match those filters" : "No property inventory available"}
           description={inventory.length
             ? "Try a different keyword, broaden your price range, or clear some filters."
-            : "No verified listings were returned by Haven or the connected CRM."}
+            : "No verified property listings are currently available."}
           action={inventory.length > 0 && <button type="button" onClick={resetSearch}>Clear search</button>}
         />}
       </>}
@@ -756,7 +756,7 @@ export default function PropertyWorkspace({
       </>}
 
       {view === "Site Visits" && <>
-        <div className="property-tool-intro"><h2>Site visits</h2><p>Bookings are created through Haven’s existing secured booking flow from an active AI conversation.</p></div>
+        <div className="property-tool-intro"><h2>Site visits</h2><p>Bookings are created through HAVEN’s secure booking flow from an active conversation.</p></div>
         {currentBooking ? <article className="property-booking-status">
           {sourceBadge(bookingProperty || { source: "crm" })}
           <h3>{(typeof currentBooking.property === "string" ? currentBooking.property : currentBooking.property?.title) || bookingProperty?.name || "Booked property visit"}</h3>
@@ -764,7 +764,7 @@ export default function PropertyWorkspace({
           <p>Status: <strong>{currentBooking.status || "Pending"}</strong></p>
           {(currentBooking.startsAt || currentBooking.starts_at) && <p>{formatDate(currentBooking.startsAt || currentBooking.starts_at)}</p>}
           <button type="button" onClick={() => setView("Property Search")}>Back to property search</button>
-        </article> : <EmptyState icon={CalendarDays} title="No visit in the active conversation" description="Choose Book Site Visit on an active CRM listing to start the Haven booking conversation." action={<button type="button" onClick={() => setView("Property Search")}>Browse live listings</button>} />}
+        </article> : <EmptyState icon={CalendarDays} title="No visit in the active conversation" description="Choose Book Site Visit on an available property to start a conversation with HAVEN." action={<button type="button" onClick={() => setView("Property Search")}>Browse available listings</button>} />}
       </>}
 
       {view === "Search History" && <>
@@ -779,8 +779,8 @@ export default function PropertyWorkspace({
       </>}
 
       {view === "Property Search" && inventory.length > 0 && <div className="property-source-summary">
-        <span><i className="demo-dot" />{inventoryCounts.demo || 0} Haven demo listings{demoListingsEnabled ? "" : " (not shown)"}</span>
-        <span><i className="live-dot" />{inventoryCounts.crm || 0} live CRM listings</span>
+        <span><i className="demo-dot" />{inventoryCounts.demo || 0} illustrative samples{demoListingsEnabled ? "" : " (not shown)"}</span>
+        <span><i className="live-dot" />{inventoryCounts.crm || 0} available listings</span>
       </div>}
 
       {details && <PropertyDetails

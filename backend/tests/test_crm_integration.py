@@ -464,8 +464,8 @@ def test_customer_identity_conflict_returns_actionable_booking_message(monkeypat
 
     assert error.value.status_code == 409
     assert error.value.detail["code"] == "CUSTOMER_IDENTITY_CONFLICT"
-    assert "phone and email match different CRM customer records" in error.value.detail["message"]
-    assert "no customer records were merged" in error.value.detail["message"]
+    assert "phone and email could not be matched to the same customer record" in error.value.detail["message"]
+    assert "no records were merged" in error.value.detail["message"]
 
 
 def test_booking_customer_link_conflict_returns_actionable_message(monkeypatch, db):
@@ -503,8 +503,8 @@ def test_booking_customer_link_conflict_returns_actionable_message(monkeypatch, 
 
     assert error.value.status_code == 409
     assert error.value.detail["code"] == "BOOKING_CUSTOMER_LINK_CONFLICT"
-    assert "do not match the CRM customer linked to this chat" in error.value.detail["message"]
-    assert "no customer records were merged" in error.value.detail["message"]
+    assert "do not match the customer linked to this chat" in error.value.detail["message"]
+    assert "no records were merged" in error.value.detail["message"]
 
 
 def test_chat_booking_returns_a_specific_slot_conflict_code(monkeypatch, db):
@@ -911,7 +911,7 @@ def test_inventory_endpoint_excludes_demo_listings_by_default(monkeypatch, db):
             "id": "crm-listing",
             "property_ref": "crm:crm-listing",
             "source": "crm",
-            "source_label": "ShinecoreX CRM Property",
+            "source_label": "Available property",
         }],
         "alternatives": [],
         "demo_total": 0,
@@ -961,7 +961,7 @@ def test_inventory_endpoint_can_show_demos_when_enabled_and_crm_unconfigured(mon
         "demo_listings_enabled": include_demo,
         "crm_total": 0,
         "crm_status": "not_configured",
-        "crm_error": "Live ShinecoreX CRM inventory is not configured.",
+        "crm_error": "Property listings are not currently available.",
     })
 
     result = list_inventory(location=None, bhk=None, transaction_type=None, page=1, limit=50)
@@ -971,7 +971,7 @@ def test_inventory_endpoint_can_show_demos_when_enabled_and_crm_unconfigured(mon
     assert result["crm_status"] == "not_configured"
     assert result["properties"][0]["property_ref"] == "demo:demo-listing"
     assert result["demo_listings_enabled"] is True
-    assert "not configured" in result["crm_error"]
+    assert "not currently available" in result["crm_error"]
 
 
 def test_inventory_endpoint_reports_crm_failure_with_explicit_demo_mode(monkeypatch, db):
@@ -1007,7 +1007,7 @@ def test_inventory_endpoint_reports_crm_failure_with_explicit_demo_mode(monkeypa
         "demo_listings_enabled": include_demo,
         "crm_total": 0,
         "crm_status": "unavailable",
-        "crm_error": "Live ShinecoreX CRM inventory is temporarily unavailable.",
+        "crm_error": "Property listings are temporarily unavailable.",
     })
 
     result = list_inventory(location=None, bhk=None, transaction_type=None, page=1, limit=50)
@@ -1666,7 +1666,7 @@ def test_telegram_commands_and_site_visit_flow_use_live_crm(monkeypatch, db):
         or {"reference": "SV-7E41B0CF9196"},
     )
     verification_prompt = deliver("/mybookings", 15)
-    assert "registered CRM full name" in verification_prompt["message"]
+    assert "registered full name" in verification_prompt["message"]
     assert "Porur Heights" not in verification_prompt["message"]
     last_four_prompt = deliver("Asha Kumar", 16)
     assert "last 4 digits" in last_four_prompt["message"]
@@ -1674,7 +1674,7 @@ def test_telegram_commands_and_site_visit_flow_use_live_crm(monkeypatch, db):
     invalid_digits = deliver("9876543210", 17)
     assert "exactly 4 numeric digits" in invalid_digits["message"]
     mismatch = deliver("9999", 18)
-    assert "did not match the same CRM customer record" in mismatch["message"]
+    assert "did not match the same customer record" in mismatch["message"]
     assert "Porur Heights" not in mismatch["message"]
     last_four_prompt = deliver("Asha Kumar", 19)
     assert "last 4 digits" in last_four_prompt["message"]
@@ -1724,7 +1724,7 @@ def test_telegram_mybookings_verification_cancel_and_attempt_limit(monkeypatch, 
     }])
 
     started = _handle_telegram_flow(db, conversation, enquiry, "/mybookings")
-    assert "registered CRM full name" in started[0]
+    assert "registered full name" in started[0]
     cancelled = _handle_telegram_flow(db, conversation, enquiry, "/cancel")
     assert "No booking details were displayed" in cancelled[0]
     assert "telegram_flow" not in (enquiry.requirements or {})
@@ -2313,8 +2313,8 @@ def test_telegram_property_browse_merges_crm_and_haven_demo_inventory(monkeypatc
     images = _telegram_property_images(properties)
     assert len(images) == 2
     assert all(item["url"].startswith("https://") for item in images)
-    assert any("Live ShinecoreX CRM Property" in item["caption"] for item in images)
-    assert any("Haven Demo Property" in item["caption"] for item in images)
+    assert any("Available property" in item["caption"] for item in images)
+    assert any("Illustrative sample" in item["caption"] for item in images)
     assert all("ID:" in item["caption"] and "BHK" in item["caption"] for item in images)
 
     monkeypatch.setattr(

@@ -483,14 +483,14 @@ def advance_sales_conversation(
         retry_request = bool(re.search(r"\b(?:retry|try again|save|submit)\b", text, re.IGNORECASE)) or affirmative
         if not retry_request:
             return SalesTurn(
-                message="Your details are still here, but the CRM update has not succeeded yet. Would you like me to retry it?",
+                message="Your details are still here, but your enquiry hasn't been confirmed yet. Would you like me to try again?",
                 retry_required=True,
             )
         flow.update(status="active", step="crm_retry", crm_sync_status="pending")
         requirements["sales_assistant"] = flow
         enquiry.requirements = requirements
         return SalesTurn(
-            message="I’m retrying the CRM update now.",
+            message="I’m trying to save your enquiry now.",
             should_sync=True,
             should_handoff=bool(requirements.get("callback_requested")),
         )
@@ -591,13 +591,13 @@ def advance_sales_conversation(
                 return None
 
             if inventory.get("crm_status") == "unavailable":
-                response = "I can't access live CRM listings right now. Would you like me to connect you with a property consultant?"
+                response = "I can't access current property listings right now. Would you like me to connect you with a property consultant?"
             elif inventory.get("crm_status") == "not_configured":
-                response = "Live property listings aren't connected right now. Would you like me to connect you with a property consultant?"
+                response = "Property listings are temporarily unavailable. Would you like me to connect you with a property consultant?"
             elif properties:
-                response = f"I found {len(properties)} available CRM listing{'s' if len(properties) != 1 else ''} matching your requirements. Would you like me to connect you with a property consultant?"
+                response = f"I found {len(properties)} available listing{'s' if len(properties) != 1 else ''} matching your requirements. Would you like me to connect you with a property consultant?"
             else:
-                response = f"I couldn't find a matching available CRM property in {requirements['location']} right now. Would you like me to connect you with a property consultant?"
+                response = f"I couldn't find a matching available property in {requirements['location']} right now. Would you like me to connect you with a property consultant?"
         else:
             response = f"I can connect you with a property consultant about selling in {requirements['location']}. Would you like me to arrange a callback?"
         flow.update(status="active", step="consultant")

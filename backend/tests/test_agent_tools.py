@@ -222,7 +222,7 @@ def test_gemini_fallback_does_not_recommend_demos_when_disabled(monkeypatch):
 
     answer, properties = agent.generate_response(db, "test-conversation")
 
-    assert "CRM inventory is not configured" in answer
+    assert "Property listings are not currently available" in answer
     assert properties == []
     db.close()
 
@@ -247,7 +247,7 @@ def test_telegram_gemini_fallback_does_not_expose_demo_properties(monkeypatch):
 
     answer, properties = agent.generate_response(db, "test-conversation")
 
-    assert "CRM inventory is not configured" in answer
+    assert "Property listings are not currently available" in answer
     assert properties == []
     db.close()
 

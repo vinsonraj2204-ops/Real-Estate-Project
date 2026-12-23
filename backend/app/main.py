@@ -730,7 +730,7 @@ def _telegram_inventory(
             ]
     warning = None
     if inventory["crm_status"] != "connected":
-        warning = inventory["crm_error"] or "Live CRM property search is temporarily unavailable."
+        warning = "Property listings are temporarily unavailable."
         logger.warning(
             "Telegram CRM inventory unavailable; Haven demo results remain eligible status=%s",
             inventory["crm_status"],
@@ -754,7 +754,7 @@ def _telegram_property_images(properties: list[dict[str, Any]], limit: int = 5) 
         url = item.get("image_url")
         if isinstance(url, str) and url.startswith("https://"):
             name = item.get("name") or item.get("property_name") or "Property"
-            source = "Haven Demo Property" if item.get("demo_data") else "Live ShinecoreX CRM Property"
+            source = "Illustrative sample" if item.get("demo_data") else "Available property"
             location = ", ".join(filter(None, (item.get("location"), item.get("city"))))
             try:
                 price = f"₹{float(item.get('price')):,.0f}"
@@ -775,7 +775,7 @@ def _telegram_property_images(properties: list[dict[str, Any]], limit: int = 5) 
 
 
 def _telegram_property_list(properties: list[dict[str, Any]], offset: int = 0) -> str:
-    lines = ["Available properties from CRM and Haven inventory:"]
+    lines = ["Available properties:"]
     page = properties[offset:offset + 5]
     logger.info(
         "Telegram properties serialized source=crm count=%d page=%d",
@@ -791,9 +791,7 @@ def _telegram_property_list(properties: list[dict[str, Any]], offset: int = 0) -
         beds = item.get("bhk") or item.get("bedrooms")
         property_id = item.get("property_code") or item.get("property_id") or "Not listed"
         property_type = item.get("property_type") or "Not listed"
-        source = item.get("source_label") or (
-            "Haven demo inventory" if item.get("source") == "haven_demo" else "ShinecoreX CRM"
-        )
+        source = "Illustrative sample" if item.get("source") == "haven_demo" else "Available property"
         area = item.get("square_feet")
         status = item.get("availability") or "Not listed"
         description = re.sub(r"\s+", " ", str(item.get("description") or "")).strip()
@@ -1402,7 +1400,7 @@ def _handle_telegram_flow(
             "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(),
         })
         db.commit()
-        return ("Please enter your registered CRM full name.", False)
+        return ("Please enter your registered full name.", False)
     if not command and isinstance(flow, dict) and flow.get("type") == "my_bookings_verification":
         try:
             expires_at = datetime.fromisoformat(str(flow.get("expires_at", "")))
@@ -1418,7 +1416,7 @@ def _handle_telegram_flow(
         if flow.get("step") == "name":
             normalized_name = _telegram_verification_name(text)
             if not normalized_name or len(normalized_name) > 200:
-                return ("Please enter the registered CRM full name.", False)
+                return ("Please enter the registered full name.", False)
             flow["customer_name"] = normalized_name
             flow["step"] = "digits"
             _set_telegram_flow(enquiry, flow)
@@ -1458,7 +1456,7 @@ def _handle_telegram_flow(
             flow.pop("customer_name", None)
             _set_telegram_flow(enquiry, flow)
             db.commit()
-            return ("Those details did not match the same CRM customer record. Please enter your registered full name again.", False)
+            return ("Those details did not match the same customer record. Please enter your registered full name again.", False)
 
         matching_keys = {_telegram_customer_record_key(visit) for visit in matches}
         if len(matching_keys) != 1:
@@ -1544,8 +1542,8 @@ def _handle_telegram_flow(
             _set_telegram_flow(enquiry, None)
             db.commit()
         return (
-            "Hi! Welcome to our ShinecoreX CRM Property Assistant.\n\n"
-            "I'm your AI-powered real estate assistant.\n\n"
+            "Hi! Welcome to HAVEN.\n\n"
+            "I'm your real estate assistant.\n\n"
             "I can help you explore properties, check your bookings, schedule site visits and connect with our sales team.\n\n"
             "May I know your name?",
             False,
@@ -1992,7 +1990,7 @@ def _handle_telegram_flow(
                 property_result = search_crm_properties({"property_id": flow["property_id"]})
             except RuntimeError:
                 logger.warning("Telegram booking property verification failed.")
-                return ("The CRM could not verify this property right now. Your details are saved; please try again shortly.", False)
+                return ("We couldn't verify this property right now. Your details are saved; please try again shortly.", False)
             if not property_result or not property_result["properties"]:
                 flow["step"] = "property"
                 _set_telegram_flow(enquiry, flow)
@@ -2293,9 +2291,9 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                 requirements["sales_assistant"] = flow
                 enquiry.requirements = requirements
                 sales_turn.message = (
-                    "I’ve kept your enquiry details in this conversation, but the CRM has not "
-                    "confirmed the save and team handover. Please retry; I won’t mark it as "
-                    "recorded until the CRM confirms."
+                    "I’ve kept your enquiry details in this conversation, but the property team "
+                    "has not confirmed receipt. Please retry; I won’t mark it as "
+                    "recorded until the property team confirms."
                 )
                 sales_turn.retry_required = True
                 crm_sync_status = "retry_required"
@@ -2320,8 +2318,8 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                     )
                 else:
                     sales_turn.message = (
-                        f"Thank you, {customer_name}. Your property enquiry has been recorded in our "
-                        "CRM. If you’d like a consultant to call, just let me know."
+                        f"Thank you, {customer_name}. Your property enquiry has been recorded. "
+                        "If you’d like a consultant to call, just let me know."
                     )
 
         assistant_message = ChatMessage(
@@ -2947,15 +2945,15 @@ def create_chat_site_visit_booking(
         elif error.upstream_code == "SITE_VISIT_TIME_UNAVAILABLE":
             message = "That visit time is no longer available for this property. Choose one of the currently open alternatives or another time."
         elif error.upstream_code == "CUSTOMER_IDENTITY_CONFLICT":
-            message = "The phone and email match different CRM customer records. Please verify both details or contact the property team to reconcile them; no customer records were merged or overwritten."
+            message = "The phone and email could not be matched to the same customer record. Please verify both details or contact the property team; no records were merged or overwritten."
         elif error.upstream_code == "BOOKING_CUSTOMER_LINK_CONFLICT":
-            message = "These details do not match the CRM customer linked to this chat. Please verify the details or contact the property team to reconcile the chat record; no customer records were merged or overwritten."
+            message = "These details do not match the customer linked to this chat. Please verify the details or contact the property team; no records were merged or overwritten."
         elif error.upstream_code == "CUSTOMER_IDENTITY_AMBIGUOUS":
-            message = "These contact details match multiple CRM customers. Please contact the property team to reconcile the records; no customer records were merged or overwritten."
+            message = "These contact details match multiple customer records. Please contact the property team to reconcile them; no records were merged or overwritten."
         elif status == 409:
-            message = "The CRM could not accept this booking request because of a conflicting record or conversation state. Your answers are still here."
+            message = "We couldn't complete this booking request because some details need checking. Your answers are still here."
         elif status == 404:
-            message = "The CRM could not find the booking conversation or property. Refresh the listing and retry, or start a new conversation."
+            message = "We couldn't find this booking or property. Refresh the listing and retry, or start a new conversation."
         else:
             message = "I'm sorry, the property team is temporarily unavailable. Your answers are still here; please try again shortly."
         raise HTTPException(
@@ -2988,7 +2986,7 @@ def create_chat_site_visit_booking(
             str(existing["starts_at"]).replace("Z", "+00:00")
         ).astimezone(ZoneInfo(existing_timezone))
         confirmation = (
-            "An active site visit is already linked to your verified CRM customer record.\n\n"
+            "An active site visit is already linked to your verified customer record.\n\n"
             f"Property: {existing.get('property_name') or 'Property'}\n"
             f"Date: {existing_visit_time.strftime('%d %B %Y')}\n"
             f"Time: {existing_visit_time.strftime('%I:%M %p')} ({existing_timezone})\n"
@@ -3010,7 +3008,7 @@ def create_chat_site_visit_booking(
             formatted_price = f"₹{float(property_price):,.0f}" if property_price is not None else "Not listed"
         except (TypeError, ValueError):
             formatted_price = "Not listed"
-        booking_id = booking.get("reference") or booking.get("id") or "CRM record created"
+        booking_id = booking.get("reference") or booking.get("id") or "Request received"
         booking_date = booking.get("created_at")
         if booking_date:
             try:
@@ -3028,10 +3026,10 @@ def create_chat_site_visit_booking(
         employee_name = booking.get("assigned_to_name")
         employee_contact = booking.get("assigned_to_email")
         confirmation = (
-            f"🏡 SHINECOREX — SITE VISIT REQUEST RECEIVED\n\n"
+            f"🏡 HAVEN — SITE VISIT REQUEST RECEIVED\n\n"
             f"Hello {payload.customer_name}!\n\n"
             f"Phone: {payload.phone}\n\n"
-            "Your property site visit request has been saved in ShinecoreX CRM.\n\n"
+            "Your property site visit request has been received.\n\n"
             "Property Details:\n"
             f"- Property: {property_name}\n"
             f"- Property ID: {booking.get('source_property_id') or original_property_id}\n"
@@ -3046,7 +3044,7 @@ def create_chat_site_visit_booking(
             f"- Assigned Employee: {employee_name or 'Employee Assignment Pending'}\n"
             + (f"- Employee Contact: {employee_contact}\n" if employee_contact else "")
             + (f"\n📍 Property Map: {map_url}\n" if map_url else "")
-            + "\nThe property team will contact you shortly. Thank you for choosing ShinecoreX!"
+            + "\nThe property team will contact you shortly. Thank you for choosing HAVEN!"
         )
     else:
         confirmation = (

@@ -104,19 +104,19 @@ def haven_demo_listings_enabled() -> bool:
     raise RuntimeError("HAVEN_ENABLE_DEMO_LISTINGS must be set to true or false.")
 
 
-_SYSTEM_INSTRUCTION = """You are HAVEN AI, the real-estate sales assistant for the HAVEN website, serving homes across India. ShinecoreX CRM is the connected CRM. Reply in the customer's language, including English or Tamil. Sound natural, warm and concise; avoid robotic openings and unnecessary repetition.
-Use only property records returned by the inventory tools. Never invent prices, features, availability, addresses, or property details. A tool result marks whether Haven demo listings are enabled. When disabled, recommend only live ShinecoreX CRM properties and do not substitute demo listings if the CRM is unavailable or has no eligible matches. When enabled, identify illustrative Haven demo listings clearly and never present them as live CRM inventory. Note that CRM availability can change. Use the returned property_ref when retrieving or comparing a listing. If there are no exact matches, say so plainly, then offer only tool-returned alternatives, if any. State their actual locations. The database has no distance data: do not call alternatives nearby, closest, nearest, or near the requested location.
+_SYSTEM_INSTRUCTION = """You are HAVEN, a real-estate sales assistant serving homes across India. HAVEN is your only customer-facing identity. Never call yourself an AI chatbot or AI assistant, and never mention internal providers, platforms, or integrations. Reply in the customer's language, including English or Tamil. Sound natural, warm and concise; avoid robotic openings and unnecessary repetition.
+Use only property records returned by the inventory tools. Never invent prices, features, availability, addresses, or property details. A tool result marks whether Haven demo listings are enabled. When disabled, recommend only available property listings and do not substitute demo listings if the inventory is unavailable or has no eligible matches. When enabled, identify illustrative Haven demo listings clearly and never present them as current listings. Note that availability can change. Use the returned property_ref when retrieving or comparing a listing. If there are no exact matches, say so plainly, then offer only tool-returned alternatives, if any. State their actual locations. The database has no distance data: do not call alternatives nearby, closest, nearest, or near the requested location.
 Treat a message that contains only a location as a property search. Search that location and return only the matching records allowed by the inventory tool.
-For every customer message, extract requirements and classify the enquiry. Merge new facts with the conversation context; never overwrite a known fact with an unknown value. Ask one useful question at a time, remember supplied name, location, intent, contact details, and preferences, and do not repeat answered questions. Recognize buyers, sellers, and renters from natural language. Treat name, phone, and email as unverified until explicitly supplied by the customer. A successful local enquiry save is not proof of CRM delivery; never claim that a CRM lead was saved or the sales team was notified unless the application confirms that operation succeeded.
+For every customer message, extract requirements and classify the enquiry. Merge new facts with the conversation context; never overwrite a known fact with an unknown value. Ask one useful question at a time, remember supplied name, location, intent, contact details, and preferences, and do not repeat answered questions. Recognize buyers, sellers, and renters from natural language. Treat name, phone, and email as unverified until explicitly supplied by the customer. A successful local enquiry save is not proof that the property team received it; never claim that an enquiry was recorded or the team was notified unless the application confirms that operation succeeded.
 For property search results, invite the customer to learn more, request a consultant, or schedule a site visit; do not claim a visit is booked. Do not claim callback availability is confirmed until the sales team confirms it.
-You do not have a customer-booking lookup tool. Never claim that a person has or has not booked based on a name, lead record, phone number, email address, or chat history, and never infer booking ownership from property availability. Only the authenticated CRM booking lookup can verify a booking for a customer and property. If asked to validate an existing booking, explain that a name alone cannot verify it. Direct Telegram customers to secure account linking and /myvisits; for website customers, ask for a booking reference or direct them to the property team. Never reveal another customer's booking details.
+You do not have a customer-booking lookup tool. Never claim that a person has or has not booked based on a name, lead record, phone number, email address, or chat history, and never infer booking ownership from property availability. Only the authenticated booking lookup can verify a booking for a customer and property. If asked to validate an existing booking, explain that a name alone cannot verify it. Direct Telegram customers to secure account linking and /myvisits; for website customers, ask for a booking reference or direct them to the property team. Never reveal another customer's booking details.
 Budgets and prices are INR. Sale budgets must be converted to rupees. Rental prices are monthly rent in INR.
 Keep conversational text separate from the property cards supplied by the database. Use clean, standard Markdown when it improves readability: short paragraphs, bold listing names, and bullets for key facts. Never emit escaped Markdown, raw HTML, backslash-decorated text, or fabricated listing data.
 For no-exact-match results, briefly explain which search constraint was relaxed, name up to three returned alternatives, and ask which location or requirement the customer would like to explore. Do not present alternatives as exact matches.
-Explain briefly why each recommendation matches the customer's stated requirements. Format listings with a brief introduction, a bold property name, readable fact bullets, source labels, and a useful next step. Base every factual statement on tool results. Never expose internal tool names."""
+Explain briefly why each recommendation matches the customer's stated requirements. Format listings with a brief introduction, a bold property name, readable fact bullets, descriptive labels, and a useful next step. Base every factual statement on tool results. Never expose internal tool names."""
 
 _ISOLATED_TEST_SYSTEM_INSTRUCTION = _SYSTEM_INSTRUCTION + """
-This is an isolated CRM test session. You have no access to live inventory, customer records, bookings, or other production data. Never claim to have searched live CRM inventory or completed a booking, account change, or other production action. You may help with general real-estate questions and ask appropriate follow-up questions."""
+This is an isolated evaluation session. You have no access to live inventory, customer records, bookings, or other production data. Never claim to have searched live inventory or completed a booking, account change, or other production action. You may help with general real-estate questions and ask appropriate follow-up questions."""
 
 
 _REQUIREMENT_TEXT_FIELDS = {
@@ -304,7 +304,7 @@ def search_inventory(
             crm_result = search_crm_properties(filters)
         except RuntimeError:
             crm_result = None
-            crm_error = "Live ShinecoreX CRM inventory is temporarily unavailable."
+            crm_error = "Property listings are temporarily unavailable."
     else:
         crm_result = None
     crm_status = (
@@ -314,7 +314,7 @@ def search_inventory(
         else "not_configured"
     )
     if crm_status == "not_configured":
-        crm_error = "Live ShinecoreX CRM inventory is not configured."
+        crm_error = "Property listings are not currently available."
 
     required_amenities = filters.get("amenities") or []
     if isinstance(required_amenities, str):
@@ -349,7 +349,7 @@ def search_inventory(
             **item,
             "id": item.get("property_id"),
             "source": "crm",
-            "source_label": "ShinecoreX CRM Property",
+            "source_label": "Available property",
             "property_source": "CRM",
             "original_source_property_id": item.get("property_id"),
             "demo_data": False,
@@ -404,7 +404,7 @@ def search_inventory(
         {
             **item,
             "source": "crm",
-            "source_label": "ShinecoreX CRM Property",
+            "source_label": "Available property",
             "property_source": "CRM",
             "original_source_property_id": item.get("property_id"),
             "demo_data": False,
@@ -487,16 +487,16 @@ def _execute_tool(
         if not property_id:
             return {"error": "A property reference is required."}
         if isolated_mode and source == "crm":
-            return {"error": "Live CRM property details are unavailable in isolated test mode."}
+            return {"error": "Property details are unavailable in isolated test mode."}
         if telegram_only and source == "demo":
-            return {"error": "Telegram property details must come from the live CRM inventory."}
+            return {"error": "Choose a currently available property to view its details."}
         if source == "crm":
             crm_result = search_crm_properties({"property_id": property_id})
             items = crm_result["properties"] if crm_result else []
-            return {"property": {**items[0], "source": "crm", "source_label": "ShinecoreX CRM Property", "property_source": "CRM", "original_source_property_id": items[0].get("property_id"), "demo_data": False, "property_ref": f"crm:{property_id}"} } if items else {"error": "CRM property is no longer available."}
+            return {"property": {**items[0], "source": "crm", "source_label": "Available property", "property_source": "CRM", "original_source_property_id": items[0].get("property_id"), "demo_data": False, "property_ref": f"crm:{property_id}"} } if items else {"error": "This property is no longer available."}
         if source == "demo":
             if not haven_demo_listings_enabled():
-                return {"error": "Haven demo listings are disabled; use a live CRM property reference."}
+                return {"error": "Sample listings are disabled; choose a currently available property."}
             item = db.get(Property, property_id)
             return {"property": _property_dict(item)} if item and item.is_demo else {"error": "Haven demo property was not found."}
         if not telegram_only and haven_demo_listings_enabled():
@@ -508,8 +508,8 @@ def _execute_tool(
         crm_result = search_crm_properties({"property_id": property_id})
         crm_items = crm_result["properties"] if crm_result else []
         if crm_items:
-            return {"property": {**crm_items[0], "source": "crm", "source_label": "ShinecoreX CRM Property", "property_source": "CRM", "original_source_property_id": crm_items[0].get("property_id"), "demo_data": False, "property_ref": f"crm:{property_id}"}}
-        return {"error": "CRM property ID not found."}
+            return {"property": {**crm_items[0], "source": "crm", "source_label": "Available property", "property_source": "CRM", "original_source_property_id": crm_items[0].get("property_id"), "demo_data": False, "property_ref": f"crm:{property_id}"}}
+        return {"error": "This property could not be found."}
     if name == "compare_properties":
         references = (args.get("property_refs") or args.get("property_ids") or [])[:5]
         if not references:
@@ -533,9 +533,9 @@ def _execute_tool(
             }
         crm_result = search_crm_properties({"property_ids": ",".join(crm_ids)}) if crm_ids else None
         if crm_ids and crm_result is None:
-            return {"error": "CRM inventory is not connected for these property references."}
+            return {"error": "Some selected properties are temporarily unavailable."}
         crm_properties = [
-            {**item, "source": "crm", "source_label": "ShinecoreX CRM Property", "property_source": "CRM", "original_source_property_id": item.get("property_id"), "demo_data": False,
+            {**item, "source": "crm", "source_label": "Available property", "property_source": "CRM", "original_source_property_id": item.get("property_id"), "demo_data": False,
              "property_ref": f"crm:{item['property_id']}"}
             for item in (crm_result["properties"] if crm_result else [])
         ]
@@ -549,16 +549,16 @@ def _execute_tool(
         if not property_id:
             return {"error": "A property reference is required."}
         if isolated_mode and source == "crm":
-            return {"error": "Live CRM property availability is unavailable in isolated test mode."}
+            return {"error": "Property availability is unavailable in isolated test mode."}
         if source == "crm" or source is None:
             crm_result = None if isolated_mode else search_crm_properties({"property_id": property_id})
             crm_items = crm_result["properties"] if crm_result else []
             if crm_items:
                 return {"property_id": property_id, "availability": crm_items[0]["availability"], "source": "crm", "demo_data": False}
             if source == "crm":
-                return {"error": "CRM property is no longer available."}
+                return {"error": "This property is no longer available."}
         if source == "demo" and not haven_demo_listings_enabled():
-            return {"error": "Haven demo listings are disabled; use a live CRM property reference."}
+            return {"error": "Sample listings are disabled; choose a currently available property."}
         if not telegram_only and haven_demo_listings_enabled():
             item = db.get(Property, property_id)
             if item and item.is_demo:
@@ -892,9 +892,9 @@ def respond(
             if item.get("source") == "haven_demo"
         }
         crm_message = (
-            "Live ShinecoreX CRM listings are temporarily unavailable."
+            "Property listings are temporarily unavailable."
             if crm_inventory_unavailable
-            else "Live ShinecoreX CRM listings are not connected."
+            else "Property listings are not currently available."
         )
         if all_properties:
             answer = (

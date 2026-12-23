@@ -1161,16 +1161,26 @@ body {
 }
 
 .telegram-qr-frame {
+  aspect-ratio: 1.16;
   background: #101316;
   border-radius: 13px;
   line-height: 0;
-  padding: 3px;
+  max-width: 220px;
+  overflow: hidden;
+  padding: 0;
+  position: relative;
+  width: 100%;
 }
 
 .telegram-qr-frame img {
   display: block;
   height: auto;
-  width: 100%;
+  left: 50%;
+  max-width: none;
+  position: absolute;
+  top: -81%;
+  transform: translateX(-50%);
+  width: 130%;
 }
 
 .telegram-connect-card-compact {

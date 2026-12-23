@@ -26,7 +26,7 @@ const API_BASE = configuredApiBase
     : "";
 const CRM_API_BASE = import.meta.env.VITE_CRM_API_URL?.trim().replace(/\/+$/, "") || "";
 const BOOKING_ORGANIZATION_ID = import.meta.env.VITE_PUBLIC_ORGANIZATION_ID?.trim() || "";
-const CHATBOT_NAME = "HAVEN AI";
+const CHATBOT_NAME = "HAVEN";
 const TELEGRAM_USERNAME = "@SHINECOREX_CRM_BOT";
 const TELEGRAM_LINK = "https://t.me/SHINECOREX_CRM_BOT";
 const initialMessages = [
@@ -117,8 +117,18 @@ function readChatState() {
   }
 }
 
+function customerFacingError(message, fallback = "This request could not be completed. Please try again.") {
+  if (
+    typeof message !== "string"
+    || /shinecorex|crm|gemini|google|failed to fetch|network|request failed/i.test(message)
+  ) {
+    return fallback;
+  }
+  return message;
+}
+
 async function crmRequest(path, options = {}) {
-  if (!CRM_API_BASE) throw new Error("Set VITE_CRM_API_URL to the CRM API base URL.");
+  if (!CRM_API_BASE) throw new Error("Property booking is temporarily unavailable. Please try again later.");
   const response = await fetch(`${CRM_API_BASE}${path}`, {
     ...options,
     headers: {
@@ -128,7 +138,10 @@ async function crmRequest(path, options = {}) {
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok || !body.success) {
-    throw new Error(body.error?.message || `CRM request failed (${response.status}).`);
+    throw new Error(customerFacingError(
+      body.error?.message || `Request failed (${response.status}).`,
+      "Property booking is temporarily unavailable. Please try again later.",
+    ));
   }
   return body.data;
 }
@@ -261,17 +274,28 @@ function normalizeMarkdown(value) {
     .replace(/\\+([*_`#>\[\]()])/g, "$1");
 }
 
+function sanitizeAssistantText(value) {
+  return String(value || "")
+    .replace(/\bShinecoreX\s+CRM(?:\s+Property)?(?:\s+(?:Assistant|Bot))?\b/gi, "HAVEN")
+    .replace(/\bShinecoreX\b/gi, "HAVEN")
+    .replace(/\b(?:Powered\s+by\s+)?(?:Google\s+)?Gemini(?:\s+AI)?(?:\s+powered)?\b/gi, "HAVEN")
+    .replace(/\b(?:HAVEN\s+AI|Haven\s+AI|AI[- ](?:Chatbot|Assistant)|AI-powered)\b/gi, "HAVEN")
+    .replace(/\bCRM\b/gi, "HAVEN")
+    .replace(/\bHAVEN\s+powered\b/gi, "HAVEN")
+    .replace(/[ \t]{2,}/g, " ");
+}
+
 function MarkdownMessage({ children }) {
   return (
     <div className="markdown-content">
-      <ReactMarkdown remarkPlugins={[remarkGfm]}>{normalizeMarkdown(children)}</ReactMarkdown>
+      <ReactMarkdown remarkPlugins={[remarkGfm]}>{sanitizeAssistantText(normalizeMarkdown(children))}</ReactMarkdown>
     </div>
   );
 }
 
 async function request(path, options = {}, adminKey = "") {
   if (!API_BASE) {
-    throw new Error("Set VITE_API_URL to the Haven API base URL before deploying.");
+    throw new Error("HAVEN is temporarily unavailable. Please try again later.");
   }
   const response = await fetch(`${API_BASE}${path}`, {
     ...options,
@@ -284,9 +308,10 @@ async function request(path, options = {}, adminKey = "") {
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
     const detail = body.detail;
-    const message = typeof detail === "string"
+    const rawMessage = typeof detail === "string"
       ? detail
       : detail?.message || `Request failed (${response.status})`;
+    const message = customerFacingError(rawMessage);
     const issue = new Error(message);
     issue.status = response.status;
     issue.code = typeof detail === "object" ? detail?.code : body.code;
@@ -304,7 +329,7 @@ function PropertyCard({ property, onViewDetails, onRequestVisit }) {
         {property.image_url
           ? <img src={property.image_url} alt={property.name} loading="lazy" />
           : <div className="property-image-placeholder"><Building2 size={28} /></div>}
-        <span className="crm-pill">{property.source_label || (property.demo_data ? "HAVEN DEMO PROPERTY" : "SHINECOREX CRM PROPERTY")}</span>
+        <span className="crm-pill">{property.demo_data ? "HAVEN SAMPLE PROPERTY" : "AVAILABLE PROPERTY"}</span>
         <button className="photo-open" aria-label="View listing"><ArrowUpRight size={17} /></button>
       </div>
       <div className="property-info">
@@ -361,11 +386,11 @@ function TelegramConnectionCard({
   return (
     <section className={`telegram-connect-card${compact ? " telegram-connect-card-compact" : ""}${booking ? " telegram-connect-card-booking" : ""}`}>
       <div className="telegram-connect-copy">
-        <span className="telegram-connect-kicker">{booking ? "BOOKING SUPPORT" : compact ? "TELEGRAM INTEGRATION" : "OFFICIAL TELEGRAM BOT"}</span>
+        <span className="telegram-connect-kicker">{booking ? "BOOKING SUPPORT" : "HAVEN ON TELEGRAM"}</span>
         {(!compact || booking) && <h3>Connect with {CHATBOT_NAME}</h3>}
         {!booking && <strong className="telegram-connect-name">{CHATBOT_NAME}</strong>}
-        {!compact && <p>Scan the QR code to connect with our official ShinecoreX CRM Bot on Telegram.</p>}
-        <a className="telegram-connect-username" href={link} target="_blank" rel="noreferrer">{displayUsername}</a>
+        {!compact && <p>Scan the QR code to continue chatting with HAVEN on Telegram.</p>}
+        <a className="telegram-connect-username" href={link} target="_blank" rel="noreferrer">HAVEN on Telegram</a>
         {!compact && <p className="telegram-scan-help">On desktop, scan with your phone’s Telegram app. On mobile, tap Open Telegram.</p>}
         <div className="telegram-connect-actions">
           <a className="telegram-open-link" href={link} target="_blank" rel="noreferrer">
@@ -382,7 +407,7 @@ function TelegramConnectionCard({
         <div className="telegram-qr-frame">
           <img
             src="/assets/shinecorex-crm-bot-telegram.jpeg"
-            alt={`Official Telegram QR code for ${displayUsername}`}
+            alt="Scan to continue chatting with HAVEN on Telegram."
             loading="eager"
           />
         </div>
@@ -489,7 +514,7 @@ function ChatBubble({
               />
             ) : (
               <div className="telegram-booking-enquiry">
-                <strong>ShinecoreX CRM</strong>
+                <strong>HAVEN</strong>
                 <span>You can check your property booking details through our Telegram bot.</span>
                 <span className="telegram-booking-unavailable">
                   {item.bookingConfirmation.telegramBotUnavailable
@@ -501,7 +526,7 @@ function ChatBubble({
           </div>
         )}
         {item.role === "assistant" && item.properties?.length > 0 && (
-          <div className="demo-disclaimer">Haven demo listings are illustrative; CRM listings reflect active inventory. Availability can change.</div>
+          <div className="demo-disclaimer">Sample listings are illustrative; available properties reflect current inventory. Availability can change.</div>
         )}
         <time className="chat-message-time" dateTime={item.timestamp}>
           {new Date(item.timestamp).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" })}
@@ -644,11 +669,14 @@ function App() {
       setInventoryCounts(nextInventory.counts);
       setDemoListingsEnabled(nextInventory.demoListingsEnabled);
       setCrmInventoryStatus(crmStatus);
-      setInventoryError(firstPage.crm_error || "");
+      setInventoryError(customerFacingError(
+        firstPage.crm_error,
+        "Property listings are temporarily unavailable.",
+      ));
       writeInventoryCache(nextInventory);
     } catch (issue) {
       setCrmInventoryStatus("unavailable");
-      setInventoryError(issue.message);
+      setInventoryError(customerFacingError(issue.message, "Property listings are temporarily unavailable."));
     } finally {
       inventoryRefresh.current = false;
     }
@@ -1182,7 +1210,7 @@ function App() {
 
   async function requestSiteVisit(property) {
     if (sending) {
-      setError("Please wait for the current Haven response before scheduling a visit.");
+      setError("Please wait for the current HAVEN response before scheduling a visit.");
       return;
     }
     if (!CRM_API_BASE) {
@@ -1863,7 +1891,7 @@ function App() {
   }
 
   const activeSectionName = {
-    chat: "AI Chat", search: "Property Search", dashboard: "Overview",
+    chat: "HAVEN", search: "Property Search", dashboard: "Overview",
     properties: "Property Listings", conversations: "AI Conversations",
     database: "Database",
   }[section];
@@ -1895,28 +1923,28 @@ function App() {
       <aside className={`sidebar ${mobileNav ? "sidebar-open" : ""}`}>
         <div className="brand">
           <div className="brand-mark"><Home size={19} strokeWidth={2.2} /></div>
-          <div><div className="brand-name">haven<span>.</span></div><div className="brand-caption">PROPERTY, THOUGHTFULLY FOUND</div></div>
+          <div><div className="brand-name">HAVEN</div><div className="brand-caption">PROPERTY, THOUGHTFULLY FOUND</div></div>
           <button className="mobile-close" onClick={() => setMobileNav(false)} aria-label="Close menu"><X size={18} /></button>
         </div>
         <div className="workspace-label">WORKSPACE</div>
         <nav className="main-nav">
-          <button className={`nav-item ${section === "chat" ? "active" : ""}`} onClick={() => navigate("chat")}><MessageCircle size={17} /><span>AI Chat</span><span className="nav-live" /></button>
+          <button className={`nav-item ${section === "chat" ? "active" : ""}`} onClick={() => navigate("chat")}><MessageCircle size={17} /><span>HAVEN</span><span className="nav-live" /></button>
           <button className={`nav-item ${section === "search" ? "active" : ""}`} onClick={() => navigate("search")}><Search size={17} /><span>Property Search</span></button>
           <button className={`nav-item ${section === "dashboard" ? "active" : ""}`} onClick={() => navigate("dashboard")}><LayoutDashboard size={17} /><span>Overview</span></button>
           <button className={`nav-item ${section === "properties" ? "active" : ""}`} onClick={() => navigate("properties")}><Building2 size={17} /><span>Property listings</span></button>
-          <button className={`nav-item ${section === "conversations" ? "active" : ""}`} onClick={() => navigate("conversations")}><MessageCircle size={17} /><span>AI conversations</span></button>
+          <button className={`nav-item ${section === "conversations" ? "active" : ""}`} onClick={() => navigate("conversations")}><MessageCircle size={17} /><span>Conversations</span></button>
           <button className={`nav-item ${section === "database" ? "active" : ""}`} onClick={() => navigate("database")}><Building2 size={17} /><span>Database</span></button>
         </nav>
         <div className="sidebar-bottom">
           <div className="demo-side-card">
             <div className="demo-side-icon"><Sparkles size={15} /></div>
             <div className="demo-side-title">A thoughtful first step.</div>
-            <div className="demo-side-copy">Your AI assistant is ready to find a place that feels like home.</div>
+            <div className="demo-side-copy">HAVEN is ready to help you find a place that feels like home.</div>
             <button onClick={() => navigate("chat")}>Start a conversation <ArrowUpRight size={13} /></button>
           </div>
           <div className="user-profile">
             <div className="profile-avatar">H</div>
-            <div className="profile-copy"><strong>Haven Workspace</strong><span>{crmInventoryStatus === "connected" ? "ShinecoreX CRM connected" : crmInventoryStatus === "loading" ? "Checking CRM connection" : "CRM connection unavailable"}</span></div>
+            <div className="profile-copy"><strong>HAVEN</strong><span>{crmInventoryStatus === "connected" ? "Property listings available" : crmInventoryStatus === "loading" ? "Checking property listings" : "Property listings temporarily unavailable"}</span></div>
             <button aria-label="Workspace settings" onClick={() => { setAdminInput(""); setAdminModal(true); }}><ChevronDown size={16} /></button>
           </div>
         </div>
@@ -1927,7 +1955,7 @@ function App() {
         <header className="topbar">
           <div className="topbar-left"><button className="mobile-menu" onClick={() => setMobileNav(true)} aria-label="Open menu"><Menu size={19} /></button><span className="breadcrumb">Workspace</span><span className="crumb-slash">/</span><span className="breadcrumb-current">{activeSectionName}</span></div>
           <div className="topbar-right">
-            <span className={`demo-top-pill ${crmInventoryStatus === "connected" ? "is-connected" : crmInventoryStatus === "loading" ? "is-checking" : "is-unavailable"}`}><span />{crmInventoryStatus === "connected" ? "CRM CONNECTED" : crmInventoryStatus === "loading" ? "CHECKING CRM" : "CRM UNAVAILABLE"}</span>
+            <span className={`demo-top-pill ${crmInventoryStatus === "connected" ? "is-connected" : crmInventoryStatus === "loading" ? "is-checking" : "is-unavailable"}`}><span />{crmInventoryStatus === "connected" ? "LISTINGS AVAILABLE" : crmInventoryStatus === "loading" ? "CHECKING LISTINGS" : "LISTINGS UNAVAILABLE"}</span>
             <div className="topbar-divider" />
             <div className="top-avatar">H</div>
           </div>
@@ -1941,21 +1969,21 @@ function App() {
                 <div>
                   <div className="eyebrow"><span className="eyebrow-dot" /> YOUR INDIA-WIDE PROPERTY CONCIERGE</div>
                   <h1>Find your place.<br /><span>Start with a conversation.</span></h1>
-                  <p>Tell me what matters most — I’ll search current property listings from ShinecoreX CRM.</p>
+                  <p>Tell me what matters most — I’ll search current property listings for you.</p>
                 </div>
-                <div className="assistant-status"><div className="assistant-avatar"><Sparkles size={20} /></div><div><strong>{CHATBOT_NAME}</strong><span><i /> Online · Gemini powered</span></div><button className="icon-btn" aria-label="Start a new conversation" title="Start a new conversation" onClick={startNewChat}><Plus size={17} /></button></div>
+                <div className="assistant-status"><div className="assistant-avatar"><Sparkles size={20} /></div><div><strong>{CHATBOT_NAME}</strong><span><i /> Here to help</span></div><button className="icon-btn" aria-label="Start a new conversation" title="Start a new conversation" onClick={startNewChat}><Plus size={17} /></button></div>
               </div>
               <div className="chat-workspace">
                 <div className="conversation-panel">
-                  <div className="conversation-meta"><span><span className="live-dot" /> SHINECOREX CRM BOT</span><span>{crmInventoryStatus === "connected" ? "Searching live ShinecoreX CRM inventory" : crmInventoryStatus === "unavailable" ? "Live CRM inventory is temporarily unavailable" : crmInventoryStatus === "not_configured" ? "Connect ShinecoreX CRM to browse listings" : "Loading CRM inventory…"}</span></div>
+                  <div className="conversation-meta"><span><span className="live-dot" /> HAVEN</span><span>{crmInventoryStatus === "connected" ? "Searching available property listings" : crmInventoryStatus === "unavailable" || crmInventoryStatus === "not_configured" ? "Property listings are temporarily unavailable" : "Loading property listings…"}</span></div>
                   <div className="messages-viewport">
                     <div className="messages-area" ref={messagesArea} onScroll={handleMessagesScroll}>
                       {isFreshChat ? (
                         <div className="chat-welcome">
                           <div className="chat-welcome-mark"><Sparkles size={27} /></div>
-                          <div className="chat-welcome-kicker">HAVEN AI · YOUR PROPERTY CONCIERGE</div>
+                          <div className="chat-welcome-kicker">HAVEN · YOUR PROPERTY CONCIERGE</div>
                           <h2>Let&apos;s find your perfect home.</h2>
-                          <p>Tell Haven what you&apos;re looking for. Discover properties, explore locations and find a home that matches your lifestyle and budget.</p>
+                          <p>Tell HAVEN what you&apos;re looking for. Discover properties, explore locations and find a home that matches your lifestyle and budget.</p>
                           <div className="chat-welcome-prompts">
                             {chatWelcomeSuggestions.map(({ title, description, prompt, icon: SuggestionIcon }) => (
                               <button type="button" key={title} onClick={() => sendMessage(prompt)} aria-label={`${title}: ${description}`}>
@@ -1982,7 +2010,7 @@ function App() {
                           key={item.id}
                         />
                       ))}
-                      {sending && <div className="chat-row chat-row-ai" role="status" aria-label="Haven is responding"><div className="assistant-avatar small"><Sparkles size={15} /></div><div className="typing-bubble"><span /><span /><span /></div></div>}
+                      {sending && <div className="chat-row chat-row-ai" role="status" aria-label="HAVEN is responding"><div className="assistant-avatar small"><Sparkles size={15} /></div><div className="typing-bubble"><span /><span /><span /></div></div>}
                     </div>
                     <button
                       type="button"
@@ -1998,9 +2026,9 @@ function App() {
                     </button>
                   </div>
                   {(error || crmRetry) && <div className="chat-error" role="status">
-                    <CircleHelp size={14} /> {error || "The CRM has not confirmed your enquiry yet."}
+                    <CircleHelp size={14} /> {error || "Your enquiry has not been confirmed yet."}
                     {teamChatRetry && <button type="button" onClick={() => requestTeamMemberChat()}>Retry team chat</button>}
-                    {crmRetry && <button type="button" onClick={() => sendMessage("Please retry saving my enquiry.", { startBooking: false })} disabled={sending}>Retry CRM handover</button>}
+                    {crmRetry && <button type="button" onClick={() => sendMessage("Please retry saving my enquiry.", { startBooking: false })} disabled={sending}>Retry enquiry</button>}
                   </div>}
                   <div className="composer-wrap">
                     {!bookingFlow && !isFreshChat && messages.length < 3 && <div className="suggestion-row">{suggestions.map((prompt) => <button key={prompt} onClick={() => sendMessage(prompt)}>{prompt}<ArrowUpRight size={12} /></button>)}</div>}
@@ -2033,7 +2061,7 @@ function App() {
                         Live chat with the property team is unavailable right now{customerChatError ? `: ${customerChatError}` : ""}. {CHATBOT_NAME} is still available.
                       </div>
                     )}
-                    <div className="composer-note"><LockKeyhole size={12} /> Your conversation is private <span>·</span> Property listings come from ShinecoreX CRM</div>
+                    <div className="composer-note"><LockKeyhole size={12} /> Your conversation is private <span>·</span> Current property listings</div>
                   </div>
                 </div>
                 <aside className="chat-side-panel">
@@ -2054,7 +2082,7 @@ function App() {
                     </div>
                   ) : <p className="side-panel-description">Your conversations in this browser will appear here.</p>}
                   <div className="side-panel-title inventory-side-title"><span>Property inventory</span><button aria-label="Refresh property inventory" title="Refresh property inventory" onClick={loadInventory}><LoaderCircle size={15} /></button></div>
-                  <p className="side-panel-description">{inventoryCounts.demo} illustrative Haven demo listings{demoListingsEnabled ? "" : " (not shown)"} · {inventoryCounts.crm} live ShinecoreX CRM listings.</p>
+                  <p className="side-panel-description">{inventoryCounts.demo} illustrative sample listings{demoListingsEnabled ? "" : " (not shown)"} · {inventoryCounts.crm} available listings.</p>
                   {inventoryError && <p className="chat-error" role="alert">{inventoryError}</p>}
                   <div className="side-listings">
                     {properties.slice(0, 3).map((property) => (
@@ -2066,9 +2094,9 @@ function App() {
                     ))}
                   </div>
                   {inventoryTotal === 0 && !inventoryError && <p className="side-panel-description">No matching listings are currently available.</p>}
-                  <div className="inventory-note"><span className="inventory-icon"><Building2 size={15} /></span><span><strong>{inventoryTotal} total properties</strong><small>{inventoryCounts.demo} Haven demo{demoListingsEnabled ? "" : " (not shown)"} · {inventoryCounts.crm} CRM</small></span><ArrowUpRight size={14} /></div>
+                  <div className="inventory-note"><span className="inventory-icon"><Building2 size={15} /></span><span><strong>{inventoryTotal} total properties</strong><small>{inventoryCounts.demo} sample{demoListingsEnabled ? "" : " (not shown)"} · {inventoryCounts.crm} available</small></span><ArrowUpRight size={14} /></div>
                   <TelegramConnectionCard compact />
-                  <div className="concierge-note"><div className="concierge-icon"><Sparkles size={15} /></div><div><strong>A better search, together.</strong><p>Share your budget, ideal location, and what you need in a home. Haven will take it from there.</p></div></div>
+                  <div className="concierge-note"><div className="concierge-icon"><Sparkles size={15} /></div><div><strong>A better search, together.</strong><p>Share your budget, ideal location, and what you need in a home. HAVEN will take it from there.</p></div></div>
                 </aside>
               </div>
             </section>
@@ -2089,7 +2117,7 @@ function App() {
 
           {section === "dashboard" && (
             <section className="admin-page">
-              <div className="page-title-row"><div><div className="eyebrow">YOUR BUSINESS AT A GLANCE</div><h1>Good morning, Haven.</h1><p>Here’s what’s happening with your enquiries today.</p></div><div className="date-chip"><CalendarDays size={15} /> Live overview</div></div>
+              <div className="page-title-row"><div><div className="eyebrow">YOUR BUSINESS AT A GLANCE</div><h1>Good morning, HAVEN.</h1><p>Here’s what’s happening with your enquiries today.</p></div><div className="date-chip"><CalendarDays size={15} /> Live overview</div></div>
               <div className="metric-grid">
                 <MetricCard label="Total enquiries" value={dashboard?.total_enquiries ?? "—"} note="All customer conversations" icon={Users} tone="lilac" />
                 <MetricCard label="New enquiries" value={dashboard?.new_enquiries ?? "—"} note="Awaiting first response" icon={Sparkles} tone="mint" />
@@ -2104,7 +2132,7 @@ function App() {
                   <EnquiryTable items={dashboard?.recent_enquiries || []} />
                 </div>
                 <div className="dashboard-aside">
-                  <div className="inventory-card"><div className="inventory-card-top"><div className="inventory-icon large"><Building2 size={19} /></div><span className="mini-status"><i /> Unified</span></div><div className="inventory-count">{inventoryTotal}</div><h3>Available properties</h3><p>{inventoryCounts.demo} illustrative Haven demo{demoListingsEnabled ? "" : " (not shown)"} · {inventoryCounts.crm} live CRM listings.</p><button className="text-button" onClick={() => navigate("properties")}>Explore properties <ArrowUpRight size={14} /></button></div>
+                  <div className="inventory-card"><div className="inventory-card-top"><div className="inventory-icon large"><Building2 size={19} /></div><span className="mini-status"><i /> Updated</span></div><div className="inventory-count">{inventoryTotal}</div><h3>Available properties</h3><p>{inventoryCounts.demo} illustrative sample{demoListingsEnabled ? "" : " (not shown)"} · {inventoryCounts.crm} available listings.</p><button className="text-button" onClick={() => navigate("properties")}>Explore properties <ArrowUpRight size={14} /></button></div>
                   <div className="pipeline-card"><div className="pipeline-heading"><h3>Lead pipeline</h3><span>{dashboard?.total_enquiries || 0} total</span></div>{(dashboard?.lead_pipeline || []).map((item) => <div className="pipeline-row" key={item.status}><span>{item.status}</span><div className="pipeline-track"><i style={{ width: `${dashboard?.total_enquiries ? Math.max(0, item.count / dashboard.total_enquiries * 100) : 0}%` }} /></div><strong>{item.count}</strong></div>)}</div>
                   <div className="followup-card"><div className="followup-icon"><BadgeIndianRupee size={18} /></div><h3>Thoughtful follow-ups<br />make a difference.</h3><p>Every conversation is a chance to understand what home means to someone.</p><button onClick={() => loadDatabase("enquiries", 1, "", "", "created_at", "desc")}>View inquiries in Database <ArrowUpRight size={13} /></button></div>
                 </div>
@@ -2114,18 +2142,18 @@ function App() {
 
           {section === "properties" && (
             <section className="admin-page">
-              <div className="page-title-row"><div><div className="eyebrow">UNIFIED PROPERTY INVENTORY</div><h1>Property listings</h1><p>{demoListingsEnabled ? "Browse Haven demo properties and active ShinecoreX CRM listings separately." : "Browse active ShinecoreX CRM listings. Haven demo listings are disabled."}</p></div><div className="count-chip"><Building2 size={15} /> {inventoryTotal} properties</div></div>
+              <div className="page-title-row"><div><div className="eyebrow">PROPERTY INVENTORY</div><h1>Property listings</h1><p>{demoListingsEnabled ? "Browse illustrative sample properties and currently available listings." : "Browse currently available property listings."}</p></div><div className="count-chip"><Building2 size={15} /> {inventoryTotal} properties</div></div>
               {inventoryError && <div className="chat-error" role="alert">{inventoryError}</div>}
-              {properties.length ? <div className="listing-grid">{properties.map((property) => <PropertyCard key={property.property_ref || property.id} property={property} onViewDetails={openPropertyDetails} />)}</div> : !inventoryError && <p className="empty-state">{crmInventoryStatus === "not_configured" ? "Connect the CRM to view available property listings." : "No active CRM properties are currently available."}</p>}
+              {properties.length ? <div className="listing-grid">{properties.map((property) => <PropertyCard key={property.property_ref || property.id} property={property} onViewDetails={openPropertyDetails} />)}</div> : !inventoryError && <p className="empty-state">No currently available properties were found.</p>}
             </section>
           )}
 
           {section === "conversations" && (
             <section className="admin-page">
-              <div className="page-title-row"><div><div className="eyebrow">EVERY QUESTION, UNDERSTOOD</div><h1>AI conversations</h1><p>Review how Haven supports customers through their property search.</p></div><div className="count-chip"><MessageCircle size={15} /> {conversations.length} conversations</div></div>
+              <div className="page-title-row"><div><div className="eyebrow">EVERY QUESTION, UNDERSTOOD</div><h1>Conversations</h1><p>Review how HAVEN supports customers through their property search.</p></div><div className="count-chip"><MessageCircle size={15} /> {conversations.length} conversations</div></div>
               {selectedConversation ? (
-                <div className="history-card"><div className="card-heading"><div><h2>Conversation transcript</h2><p>Conversation {selectedConversation.slice(0, 8)} · Private admin view</p></div><button className="text-button" onClick={() => { setSelectedConversation(null); setHistory([]); }}><ArrowDownLeft size={14} /> Back to conversations</button></div><div className="history-messages">{history.map((item, index) => <div key={index} className={`history-message ${item.role === "user" ? "user" : ""}`}><span>{item.role === "user" ? "CUSTOMER" : item.role === "employee" ? "TEAM HANDOFF" : "SHINECOREX CRM BOT"}</span>{item.role === "user" ? <p>{item.content}</p> : <MarkdownMessage>{item.content}</MarkdownMessage>}</div>)}</div></div>
-              ) : loadingPage ? <LoadingState /> : <div className="conversation-list">{conversations.map((item) => <button className="conversation-item" key={item.conversation_id} onClick={() => openConversation(item.conversation_id)}><div className="conversation-avatar"><MessageCircle size={17} /></div><div className="conversation-summary"><strong>{item.customer_name}</strong><span>{item.last_message || "No messages yet"}</span><small>{item.message_count} messages · {timeLabel(item.updated_at)}</small></div><ArrowUpRight size={16} /></button>)}{!conversations.length && <EmptyState title="No conversations yet" copy="Customer conversations will appear here after the first chat." />}</div>}
+                <div className="history-card"><div className="card-heading"><div><h2>Conversation transcript</h2><p>Conversation {selectedConversation.slice(0, 8)} · Private admin view</p></div><button className="text-button" onClick={() => { setSelectedConversation(null); setHistory([]); }}><ArrowDownLeft size={14} /> Back to conversations</button></div><div className="history-messages">{history.map((item, index) => <div key={index} className={`history-message ${item.role === "user" ? "user" : ""}`}><span>{item.role === "user" ? "CUSTOMER" : item.role === "employee" ? "TEAM HANDOFF" : "HAVEN"}</span>{item.role === "user" ? <p>{item.content}</p> : <MarkdownMessage>{item.content}</MarkdownMessage>}</div>)}</div></div>
+              ) : loadingPage ? <LoadingState /> : <div className="conversation-list">{conversations.map((item) => <button className="conversation-item" key={item.conversation_id} onClick={() => openConversation(item.conversation_id)}><div className="conversation-avatar"><MessageCircle size={17} /></div><div className="conversation-summary"><strong>{item.customer_name}</strong><span>{sanitizeAssistantText(item.last_message) || "No messages yet"}</span><small>{item.message_count} messages · {timeLabel(item.updated_at)}</small></div><ArrowUpRight size={16} /></button>)}{!conversations.length && <EmptyState title="No conversations yet" copy="Customer conversations will appear here after the first chat." />}</div>}
             </section>
           )}
 
@@ -2137,7 +2165,7 @@ function App() {
               </div>
               <div className="database-stat-grid">
                 <MetricCard label="HAVEN Demo Properties" value={databaseStats?.demo_total ?? "—"} note="Original local demo records" icon={Sparkles} tone="peach" />
-                <MetricCard label="Live ShinecoreX CRM Properties" value={databaseStats?.crm_total ?? "—"} note="All CRM inventory statuses" icon={Building2} tone="mint" />
+                <MetricCard label="Live Properties" value={databaseStats?.crm_total ?? "—"} note="All listing statuses" icon={Building2} tone="mint" />
                 <MetricCard label="Total Properties" value={databaseStats?.total_properties ?? "—"} note="Distinct records across sources" icon={Building2} tone="blue" />
                 {databaseStats?.other_local_total > 0 && <MetricCard label="Other local properties" value={databaseStats.other_local_total} note="Stored outside the two inventory sources" icon={Home} tone="peach" />}
                 <MetricCard label="Customer enquiries" value={databaseStats?.total_enquiries ?? "—"} note="Saved lead records" icon={Users} tone="lilac" />
@@ -2218,7 +2246,7 @@ function DatabasePropertiesTable({ items, onDetails }) {
       <table className="enquiry-table database-table">
         <thead><tr><th>Source</th><th>Property ID</th><th>Property</th><th>Location</th><th>Type</th><th>BHK</th><th>Price</th><th>Rent / month</th><th>Area</th><th>Availability</th><th>Created</th><th /></tr></thead>
         <tbody>{items.map((item) => <tr key={item.id}>
-          <td><span className="interest-pill">{item.demo_data ? "HAVEN Demo" : item.source === "crm" ? "ShinecoreX CRM" : "Local"}</span></td>
+          <td><span className="interest-pill">{item.demo_data ? "HAVEN Sample" : item.source === "crm" ? "Live listing" : "Local"}</span></td>
           <td className="mono-cell">{item.id}</td>
           <td><strong>{item.name}</strong><small className="table-subline">{item.furnishing}</small></td>
           <td>{item.location}</td><td>{item.property_type}</td><td>{item.bhk ?? "—"}</td>
@@ -2299,18 +2327,18 @@ function RecordModal({ record, onClose }) {
       <section className="record-modal" role="dialog" aria-modal="true" aria-label="Database record details">
         <button type="button" className="modal-close" onClick={onClose} aria-label="Close record details"><X size={17} /></button>
         {property && <>
-          <div className="record-photo">{property.image_url ? <img src={property.image_url} alt={property.name} /> : <div className="property-image-placeholder"><Building2 size={30} /></div>}<span className="crm-pill">CRM LISTING</span></div>
+          <div className="record-photo">{property.image_url ? <img src={property.image_url} alt={property.name} /> : <div className="property-image-placeholder"><Building2 size={30} /></div>}<span className="crm-pill">LIVE LISTING</span></div>
           <div className="record-content"><div className="eyebrow">{property.id || property.property_id} · {listingLocation(property)}</div><h2>{property.name}</h2><p className="record-intro">{property.description}</p>
             <div className="record-fact-grid"><span>Property type<strong>{property.bhk || "—"} BHK {property.property_type}</strong></span><span>{property.transaction_type === "rent" ? "Monthly rent" : "Price"}<strong>{money(property.price, property.transaction_type)}</strong></span><span>Built-up area<strong>{Number(property.square_feet || 0).toLocaleString("en-IN")} sq.ft.</strong></span><span>Availability<strong>{property.availability || "Confirm with team"}</strong></span><span>Furnishing<strong>{property.furnishing || "Not specified"}</strong></span><span>Possession<strong>{property.possession_date || "Confirm with team"}</strong></span><span>Full address<strong>{property.full_address || property.address || "Contact the property team for the address."}</strong></span></div>
-            <h3>Amenities</h3><div className="amenity-chips">{(property.amenities || []).map((amenity) => <span key={amenity}>{amenity}</span>)}</div><p className="record-footnote">CRM listing. Availability can change; please confirm with the property team.</p>
+            <h3>Amenities</h3><div className="amenity-chips">{(property.amenities || []).map((amenity) => <span key={amenity}>{amenity}</span>)}</div><p className="record-footnote">Availability can change; please confirm with the property team.</p>
           </div>
         </>}
         {enquiry && <div className="record-content"><div className="eyebrow">CUSTOMER ENQUIRY · ENQ-{enquiry.id}</div><h2>{enquiry.customer_name}</h2><p className="record-intro">{enquiry.summary || "No summary saved for this enquiry."}</p>
           <div className="record-fact-grid"><span>Email<strong>{enquiry.email || "Not provided"}</strong></span><span>Phone<strong>{enquiry.phone || "Not provided"}</strong></span><span>Category<strong>{enquiry.category}</strong></span><span>Lead status<strong>{enquiry.lead_status}</strong></span><span>Created<strong>{dateTimeLabel(enquiry.created_at)}</strong></span><span>Budget<strong>{requirements.budget ? money(requirements.budget, requirements.transaction_type) : "Not provided"}</strong></span><span>Preferred location<strong>{requirements.location || "Not provided"}</strong></span><span>Property type<strong>{requirements.property_type || "Not provided"}</strong></span></div>
           <h3>Requirements shared</h3><div className="requirement-chips">{Object.entries(requirements).filter(([, value]) => value !== null && value !== "" && value !== undefined).map(([key, value]) => <span key={key}><b>{key.replaceAll("_", " ")}:</b> {key === "budget" ? money(value, requirements.transaction_type) : String(value)}</span>)}</div>
-          <h3>Conversation</h3><div className="record-transcript">{(enquiry.messages || []).map((item, index) => <div className={`history-message ${item.role === "user" ? "user" : ""}`} key={index}><span>{item.role === "user" ? "CUSTOMER" : "SHINECOREX CRM BOT"} · {dateTimeLabel(item.created_at)}</span>{item.role === "user" ? <p>{item.content}</p> : <MarkdownMessage>{item.content}</MarkdownMessage>}</div>)}</div>
+          <h3>Conversation</h3><div className="record-transcript">{(enquiry.messages || []).map((item, index) => <div className={`history-message ${item.role === "user" ? "user" : ""}`} key={index}><span>{item.role === "user" ? "CUSTOMER" : "HAVEN"} · {dateTimeLabel(item.created_at)}</span>{item.role === "user" ? <p>{item.content}</p> : <MarkdownMessage>{item.content}</MarkdownMessage>}</div>)}</div>
         </div>}
-        {conversation && <div className="record-content"><div className="eyebrow">CONVERSATION · CUSTOMER {conversation.customer_id ? `ENQ-${conversation.customer_id}` : "NOT IDENTIFIED"}</div><h2>Conversation history</h2><p className="record-intro">Started with: “{conversation.customer_message}”</p><div className="record-transcript">{(detail.messages || []).map((item, index) => <div className={`history-message ${item.role === "user" ? "user" : ""}`} key={index}><span>{item.role === "user" ? "CUSTOMER" : "SHINECOREX CRM BOT"} · {dateTimeLabel(item.created_at)}</span>{item.role === "user" ? <p>{item.content}</p> : <MarkdownMessage>{item.content}</MarkdownMessage>}</div>)}</div></div>}
+        {conversation && <div className="record-content"><div className="eyebrow">CONVERSATION · CUSTOMER {conversation.customer_id ? `ENQ-${conversation.customer_id}` : "NOT IDENTIFIED"}</div><h2>Conversation history</h2><p className="record-intro">Started with: “{conversation.customer_message}”</p><div className="record-transcript">{(detail.messages || []).map((item, index) => <div className={`history-message ${item.role === "user" ? "user" : ""}`} key={index}><span>{item.role === "user" ? "CUSTOMER" : "HAVEN"} · {dateTimeLabel(item.created_at)}</span>{item.role === "user" ? <p>{item.content}</p> : <MarkdownMessage>{item.content}</MarkdownMessage>}</div>)}</div></div>}
       </section>
     </div>
   );
