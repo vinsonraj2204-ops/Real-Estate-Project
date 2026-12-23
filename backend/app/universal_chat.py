@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session
 
-from .agent import search_inventory
+from .agent import haven_demo_listings_enabled, search_inventory
 from .models import Enquiry
 from .sales_flow import (
     SalesTurn,
@@ -119,12 +119,40 @@ def _search_filters(requirements: dict[str, Any]) -> dict[str, Any]:
 
 
 def _search(db: Session, requirements: dict[str, Any]) -> dict[str, Any]:
-    return search_inventory(
+    filters = _search_filters(requirements)
+    inventory = search_inventory(
         db,
-        _search_filters(requirements),
+        filters,
         include_crm=True,
         include_demo=False,
     )
+    if inventory.get("properties") or not haven_demo_listings_enabled():
+        return inventory
+
+    demo_inventory = search_inventory(
+        db,
+        filters,
+        include_crm=False,
+        include_demo=True,
+    )
+    demo_properties = demo_inventory.get("properties") or []
+    if not demo_properties:
+        return inventory
+
+    return {
+        **inventory,
+        "properties": [
+            {
+                **item,
+                "source_label": "Illustrative Sample",
+                "availability": "Sample only - not verified",
+            }
+            for item in demo_properties
+        ],
+        "alternatives": [],
+        "demo_total": demo_inventory.get("demo_total", len(demo_properties)),
+        "demo_listings_enabled": True,
+    }
 
 
 def _property_actions(properties: list[dict[str, Any]]) -> list[dict[str, str]]:
@@ -387,6 +415,11 @@ def advance_universal_chat(
         property_item = _selected_property(requirements, selected_property_ref)
         if property_item:
             details = [
+                *(
+                    ["Illustrative sample listing only; availability is not verified."]
+                    if property_item.get("demo_data") is True
+                    else []
+                ),
                 f"Property: {property_item.get('name') or 'Property'}",
                 f"Location: {property_item.get('location') or property_item.get('city') or 'Not listed'}",
                 f"Type: {property_item.get('property_type') or 'Not listed'}",
@@ -410,6 +443,23 @@ def advance_universal_chat(
         return SalesTurn(message="I can help with property details once we find some matching listings.")
 
     if _is_site_visit(text):
+        recommended_properties = requirements.get("recommended_properties") or []
+        if recommended_properties and all(
+            item.get("demo_data") is True for item in recommended_properties
+        ):
+            flow["state"] = SHOW_PROPERTIES
+            requirements["universal_chat"] = flow
+            enquiry.requirements = requirements
+            return SalesTurn(
+                message=(
+                    "These are illustrative samples and cannot be booked for a site visit. "
+                    "Would you like me to connect you with a colleague or search another area?"
+                ),
+                actions=[{
+                    "label": "Connect with a Colleague",
+                    "value": "Connect with a Colleague",
+                }],
+            )
         flow["state"] = SITE_VISIT_BOOKING
         requirements["universal_chat"] = flow
         requirements["site_visit_workflow"] = {"status": "SEARCHING"}
@@ -517,10 +567,15 @@ def advance_universal_chat(
     if not requirements.get("customer_intent"):
         flow["state"] = IDENTIFY_INTENT
         name = requirements.get("customer_name")
+        location = requirements.get("location")
         requirements["universal_chat"] = flow
         enquiry.requirements = requirements
         return SalesTurn(
-            message=f"Nice to meet you, {name}! Are you looking to buy, sell, or rent a property?"
+            message=(
+                f"Nice to meet you, {name}! Are you looking to buy, sell or rent in {location}?"
+                if location
+                else f"Nice to meet you, {name}! Are you looking to buy, sell, or rent a property?"
+            )
         )
 
     if not requirements.get("location"):
@@ -681,7 +736,7 @@ def advance_universal_chat(
 
         inventory = _search(db, requirements)
         properties = inventory.get("properties") or []
-        if inventory.get("crm_status") != "connected":
+        if inventory.get("crm_status") != "connected" and not properties:
             flow["state"] = COMPLETED
             requirements["universal_chat"] = flow
             enquiry.requirements = requirements
@@ -724,9 +779,33 @@ def advance_universal_chat(
         requirements["interested_property_refs"] = [
             item.get("property_ref") for item in properties if item.get("property_ref")
         ]
-        requirements["site_visit_workflow"] = {"status": "PROPERTY_SELECTED"}
+        demo_only = all(item.get("demo_data") is True for item in properties)
+        requirements["site_visit_workflow"] = {
+            "status": "SAMPLES_SHOWN" if demo_only else "PROPERTY_SELECTED"
+        }
         enquiry.requirements = requirements
         location_text = requirements.get("location")
+        if demo_only:
+            inventory_status = inventory.get("crm_status")
+            if inventory_status == "unavailable":
+                inventory_message = "The live CRM inventory is temporarily unavailable"
+            elif inventory_status == "not_configured":
+                inventory_message = "The live CRM inventory isn't connected"
+            else:
+                inventory_message = "I couldn't find matching live CRM properties"
+            sample_message = (
+                f"{inventory_message} in {location_text}. These are illustrative sample listings only; "
+                "their availability is not verified."
+            )
+            return SalesTurn(
+                message=sample_message,
+                properties=properties[:50],
+                actions=_property_actions(properties[:50]),
+                followup_message=(
+                    f"{PROPERTY_FOLLOWUP} These sample listings cannot be booked for a site visit."
+                ),
+                followup_actions=PROPERTY_FOLLOWUP_ACTIONS,
+            )
         return SalesTurn(
             message=(
                 f"Certainly, {requirements['customer_name']}! "

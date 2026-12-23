@@ -1,9 +1,11 @@
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from backend.app.database import Base
 from backend.app.models import Conversation, Enquiry
-from backend.app import universal_chat
+from backend.app import agent, universal_chat
+from backend.app.seed import seed_properties
 
 
 def make_db():
@@ -34,6 +36,12 @@ def test_porur_location_only_asks_name_before_search(monkeypatch):
         db, enquiry(db), "I'm looking for a property in Porur", "Asia/Kolkata",
     )
     assert turn.message == "May I know your name, please?"
+    turn = universal_chat.advance_universal_chat(
+        db, enquiry(db), "Josh", "Asia/Kolkata",
+    )
+    assert turn.message == (
+        "Nice to meet you, Josh! Are you looking to buy, sell or rent in Porur?"
+    )
     assert called == []
 
 
@@ -373,3 +381,126 @@ def test_identical_search_filters_do_not_return_duplicate_property_cards(monkeyp
     assert repeated.properties == []
     assert "already shared" in repeated.message
     assert len(searches) == 1
+
+
+@pytest.mark.parametrize(
+    ("crm_mode", "expected_status"),
+    [
+        ("not_configured", "not_configured"),
+        ("unavailable", "unavailable"),
+        ("no_matches", "connected"),
+    ],
+)
+def test_demo_inventory_fallback_is_labelled_and_only_used_when_crm_has_no_match(
+    monkeypatch, crm_mode, expected_status,
+):
+    db = make_db()
+    seed_properties(db)
+    monkeypatch.setenv("HAVEN_ENABLE_DEMO_LISTINGS", "true")
+    if crm_mode == "not_configured":
+        monkeypatch.setattr(agent, "search_crm_properties", lambda _filters: None)
+    elif crm_mode == "unavailable":
+        def unavailable(_filters):
+            raise RuntimeError("CRM request failed")
+
+        monkeypatch.setattr(agent, "search_crm_properties", unavailable)
+    else:
+        monkeypatch.setattr(
+            agent,
+            "search_crm_properties",
+            lambda _filters: {"properties": [], "alternatives": []},
+        )
+
+    result = universal_chat._search(
+        db,
+        {"customer_intent": "BUY", "location": "Porur"},
+    )
+
+    assert result["crm_status"] == expected_status
+    assert result["demo_listings_enabled"] is True
+    assert result["properties"]
+    assert all(item["demo_data"] is True for item in result["properties"])
+    assert all(item["source_label"] == "Illustrative Sample" for item in result["properties"])
+    assert all(item["availability"] == "Sample only - not verified" for item in result["properties"])
+    db.close()
+
+
+def test_universal_flow_shows_sample_cards_and_followup_when_crm_is_unavailable(monkeypatch):
+    db = make_db()
+    seed_properties(db)
+    eq = enquiry(db)
+    eq.requirements = {
+        "customer_name": "Josh",
+        "customer_intent": "BUY",
+        "location": "Porur",
+        "universal_chat": {"state": universal_chat.IDENTIFY_INTENT},
+    }
+    db.commit()
+    monkeypatch.setenv("HAVEN_ENABLE_DEMO_LISTINGS", "true")
+
+    def unavailable(_filters):
+        raise RuntimeError("CRM request failed")
+
+    monkeypatch.setattr(agent, "search_crm_properties", unavailable)
+
+    turn = universal_chat.advance_universal_chat(
+        db, eq, "Buy", "Asia/Kolkata",
+    )
+
+    assert "live CRM inventory is temporarily unavailable" in turn.message
+    assert "illustrative sample listings only" in turn.message
+    assert turn.properties
+    assert turn.followup_message.startswith(universal_chat.PROPERTY_FOLLOWUP)
+    assert "cannot be booked for a site visit" in turn.followup_message
+    assert eq.requirements["site_visit_workflow"]["status"] == "SAMPLES_SHOWN"
+    db.close()
+
+
+def test_demo_fallback_respects_disabled_flag_and_prefers_real_crm_matches(monkeypatch):
+    db = make_db()
+    seed_properties(db)
+    filters = {"customer_intent": "BUY", "location": "Porur"}
+    monkeypatch.setattr(agent, "search_crm_properties", lambda _filters: None)
+    monkeypatch.setenv("HAVEN_ENABLE_DEMO_LISTINGS", "false")
+
+    disabled = universal_chat._search(db, filters)
+    assert disabled["properties"] == []
+
+    crm_listing = {
+        "property_id": "crm-porur",
+        "name": "Actual CRM Home",
+        "location": "Porur",
+        "transaction_type": "sale",
+        "price": 7_000_000,
+        "availability": "Available",
+    }
+    monkeypatch.setenv("HAVEN_ENABLE_DEMO_LISTINGS", "true")
+    monkeypatch.setattr(
+        agent,
+        "search_crm_properties",
+        lambda _filters: {"properties": [crm_listing], "alternatives": []},
+    )
+
+    connected = universal_chat._search(db, filters)
+    assert [item["source"] for item in connected["properties"]] == ["crm"]
+    assert connected["properties"][0]["demo_data"] is False
+    db.close()
+
+
+def test_sample_listings_cannot_be_submitted_for_site_visits():
+    db = make_db()
+    eq = enquiry(db)
+    eq.requirements = {
+        "customer_name": "Customer",
+        "recommended_properties": [{"demo_data": True, "property_ref": "demo:CHN-001"}],
+        "site_visit_workflow": {"status": "SAMPLES_SHOWN"},
+        "universal_chat": {"state": universal_chat.SHOW_PROPERTIES},
+    }
+    db.commit()
+
+    turn = universal_chat.advance_universal_chat(
+        db, eq, "Book a Site Visit", "Asia/Kolkata",
+    )
+
+    assert "cannot be booked for a site visit" in turn.message
+    assert eq.requirements["universal_chat"]["state"] == universal_chat.SHOW_PROPERTIES

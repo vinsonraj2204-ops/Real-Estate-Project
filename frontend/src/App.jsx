@@ -444,7 +444,7 @@ function PropertyCard({ property, onViewDetails, onRequestVisit, onSelectPropert
         {property.image_url
           ? <img src={property.image_url} alt={property.name} loading="lazy" />
           : <div className="property-image-placeholder"><Building2 size={28} /></div>}
-        <span className="crm-pill">{isDemoListing ? "HAVEN DEMO LISTING" : "CRM LISTING"}</span>
+        <span className="crm-pill">{isDemoListing ? "HAVEN SAMPLE LISTING" : "CRM LISTING"}</span>
         <button className="photo-open" aria-label="View listing"><ArrowUpRight size={17} /></button>
       </div>
       <div className="property-info">

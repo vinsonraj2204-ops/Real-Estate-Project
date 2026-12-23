@@ -1196,7 +1196,7 @@ def test_chat_routes_property_location_wording_to_persisted_sales_workflow(monke
         message="Josh",
     ), db)
     assert intent["message"] == (
-        "Nice to meet you, Josh! Are you looking to buy, sell, or rent a property?"
+        "Nice to meet you, Josh! Are you looking to buy, sell or rent in pallavaram?"
     )
     results = chat(ChatRequest(
         conversation_id=greeting["conversation_id"],
