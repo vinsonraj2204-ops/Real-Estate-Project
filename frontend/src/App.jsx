@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import PropertyWorkspace from "./PropertyWorkspace.jsx";
+import WelcomeLanding from "./WelcomeLanding.jsx";
 import {
   indiaDate,
   isFutureKolkataDateTime,
@@ -498,13 +499,18 @@ function MetricCard({ label, value, note, icon: Icon, tone }) {
 
 function App() {
   const [cachedInventory] = useState(readInventoryCache);
+  const [showWelcome] = useState(() => (
+    window.location.pathname === "/" || window.location.pathname === "/index.html"
+  ));
   const inventorySnapshot = useRef(cachedInventory || {
     properties: [],
     total: 0,
     counts: { demo: 0, crm: 0 },
     demoListingsEnabled: false,
   });
-  const [section, setSection] = useState("chat");
+  const [section, setSection] = useState(() => (
+    window.location.pathname === "/properties" ? "search" : "chat"
+  ));
   const [messages, setMessageState] = useState(() => normalizeChatMessages(chatStateValue("messages", initialMessages)));
   const [newMessageCount, setNewMessageCount] = useState(0);
   const [conversationId, setConversationId] = useState(() => chatStateValue("conversationId", null));
@@ -1838,6 +1844,17 @@ function App() {
     meeting_location: "text",
   };
   const localToday = indiaDate();
+
+  if (showWelcome) {
+    return (
+      <WelcomeLanding
+        properties={properties}
+        inventoryCounts={inventoryCounts}
+        crmStatus={crmInventoryStatus}
+        inventoryError={inventoryError}
+      />
+    );
+  }
 
   return (
     <div className="app-shell" data-theme="light">
