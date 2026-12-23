@@ -63,13 +63,12 @@ def test_natural_buy_flow_extracts_all_initial_facts(monkeypatch):
         db, enquiry(db), "I want to buy", "Asia/Kolkata",
     )
 
-    assert "matching properties" in turn.message
-    assert turn.properties == [listing]
-    assert turn.followup_message == (
-        "Would you like more details about any of these properties, "
-        "or would you like to speak with one of our property consultants?"
+    assert turn.message == (
+        "Certainly, Priya! Let me find properties available in Velachery."
     )
-    assert turn.followup_actions[0]["label"] == "Speak to a property consultant"
+    assert turn.properties == [listing]
+    assert turn.followup_message == universal_chat.PROPERTY_FOLLOWUP
+    assert turn.followup_actions == universal_chat.PROPERTY_FOLLOWUP_ACTIONS
 
 
 def test_changed_location_performs_a_new_search(monkeypatch):
@@ -98,7 +97,7 @@ def test_changed_location_performs_a_new_search(monkeypatch):
         db, enquiry(db), "Actually, show me properties in Porur instead", "Asia/Kolkata",
     )
 
-    assert "matching properties" in turn.message
+    assert "Let me find properties available in Porur." in turn.message
     assert searches[-1]["location"] == "Porur"
 
 
@@ -116,7 +115,7 @@ def test_phone_call_collects_availability_and_valid_contact(monkeypatch):
     turn = universal_chat.advance_universal_chat(
         db, eq, "Phone call", "Asia/Kolkata",
     )
-    assert "availability" in turn.message
+    assert "preferred date and time" in turn.message
 
     turn = universal_chat.advance_universal_chat(
         db, eq, "Tomorrow at 3 PM", "Asia/Kolkata",
@@ -131,6 +130,20 @@ def test_phone_call_collects_availability_and_valid_contact(monkeypatch):
     assert eq.phone == "+919876543210"
     assert eq.email == "sam@example.com"
     assert eq.requirements["callback_requested"] is True
+    callback = eq.requirements["callback_enquiry"]
+    assert callback["communication_type"] == "phone_call"
+    assert callback["request_status"] == "pending_callback"
+    assert callback["conversation_id"] == eq.conversation_id
+    assert callback["preferred_callback"]["date"] == eq.requirements["preferred_callback_date"]
+    assert callback["preferred_callback"]["time"] == eq.requirements["preferred_callback_time"]
+    assert len(eq.requirements["callback_requests"]) == 1
+
+    retry = universal_chat.advance_universal_chat(
+        db, eq, "Please retry", "Asia/Kolkata",
+    )
+    assert retry.should_sync is True
+    assert eq.requirements["callback_enquiry"]["request_id"] == callback["request_id"]
+    assert len(eq.requirements["callback_requests"]) == 1
 
 
 def test_live_chat_selects_handoff(monkeypatch):
@@ -277,9 +290,86 @@ def test_human_request_offers_distinct_live_chat_and_callback_actions():
         db, eq, "Can I speak to someone?", "Asia/Kolkata",
     )
 
-    assert "Of course, Customer!" in turn.message
+    assert "Certainly, Customer!" in turn.message
+    assert "Live Chat with our property consultant or a Phone Call" in turn.message
     assert [action["label"] for action in turn.actions] == [
-        "Start Live Chat",
-        "Request a Callback",
+        "Live Chat",
+        "Phone Call",
     ]
     assert turn.should_handoff is False
+
+
+def test_property_followup_actions_route_to_colleague_site_visit_and_details(monkeypatch):
+    db = make_db()
+    eq = enquiry(db)
+    listing = {
+        "property_id": "listing-1",
+        "property_ref": "crm:listing-1",
+        "name": "Available Apartment",
+        "location": "Porur",
+        "source": "crm",
+        "demo_data": False,
+    }
+    eq.customer_name = "Customer"
+    eq.requirements = {
+        "customer_name": "Customer",
+        "customer_intent": "BUY",
+        "location": "Porur",
+        "recommended_properties": [listing],
+        "universal_chat": {"state": universal_chat.SHOW_PROPERTIES},
+    }
+    db.commit()
+
+    connect = universal_chat.advance_universal_chat(
+        db, eq, "Connect with a Colleague", "Asia/Kolkata",
+    )
+    assert connect.actions == universal_chat.COMMUNICATION_ACTIONS
+    assert connect.message.startswith("Certainly, Customer!")
+
+    visit = universal_chat.advance_universal_chat(
+        db, eq, "Book a Site Visit", "Asia/Kolkata",
+    )
+    assert "Which property" in visit.message
+    assert eq.requirements["universal_chat"]["state"] == universal_chat.SITE_VISIT_BOOKING
+
+    details = universal_chat.advance_universal_chat(
+        db, eq, "Know More About Properties", "Asia/Kolkata",
+    )
+    assert "Which property" in details.message
+
+
+def test_identical_search_filters_do_not_return_duplicate_property_cards(monkeypatch):
+    db = make_db()
+    eq = enquiry(db)
+    listing = {
+        "property_id": "listing-1",
+        "property_ref": "crm:listing-1",
+        "name": "Available Apartment",
+        "location": "Porur",
+        "source": "crm",
+        "demo_data": False,
+    }
+    searches = []
+    monkeypatch.setattr(
+        universal_chat,
+        "_search",
+        lambda *_args: searches.append(True) or {
+            "crm_status": "connected",
+            "properties": [listing],
+        },
+    )
+    eq.requirements = {
+        "customer_name": "Customer",
+        "customer_intent": "BUY",
+        "location": "Porur",
+        "universal_chat": {"state": universal_chat.IDENTIFY_INTENT},
+    }
+    db.commit()
+
+    first = universal_chat.advance_universal_chat(db, eq, "Buy", "Asia/Kolkata")
+    repeated = universal_chat.advance_universal_chat(db, eq, "Show me those properties", "Asia/Kolkata")
+
+    assert first.properties == [listing]
+    assert repeated.properties == []
+    assert "already shared" in repeated.message
+    assert len(searches) == 1

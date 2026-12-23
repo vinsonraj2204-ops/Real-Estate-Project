@@ -1297,15 +1297,18 @@ def test_live_chat_handoff_confirms_only_when_crm_accepts_and_offers_phone_fallb
     ), db)
 
     if handoff_available:
-        assert result["message"] == "A colleague is being connected. You can continue chatting here."
+        assert result["message"] == (
+            "Sure, Josh! I'll connect you with an available property consultant. "
+            "Please wait while we connect you."
+        )
         assert result["control"] == "waiting"
         assert enquiry.requirements["sales_assistant"]["step"] == "live_chat"
         assert result["assistant_messages"][0]["actions"] == []
         assert enquiry.lead_status == "New"
     else:
-        assert result["message"] == "Live chat isn't available right now. Would you prefer a callback?"
+        assert result["message"] == "Live chat isn't available right now. Would you prefer a phone call?"
         assert result["assistant_messages"][0]["actions"] == [
-            {"label": "Request a Callback", "value": "Request a Callback"},
+            {"label": "Phone Call", "value": "Phone Call"},
         ]
         assert result.get("retry_available") is None
         assert enquiry.requirements["sales_assistant"]["step"] == "communication_selection"
@@ -1644,8 +1647,9 @@ def test_callback_confirmation_depends_on_existing_crm_sync_result(monkeypatch, 
     assert handoff_calls == []
     if crm_available:
         assert result["message"] == (
-            "Thank you, Josh! Your callback request has been shared with our property team. "
-            "One of our colleagues will contact you at your preferred time.\n\n"
+            "Thanks, Josh! Your callback details have been saved. "
+            "The call is not scheduled yet; please wait for the property team to confirm "
+            "availability.\n\n"
             "Have a great day! Is there anything else I can help you with?"
         )
         assert result["crm_sync_status"] == "saved"
@@ -1654,6 +1658,8 @@ def test_callback_confirmation_depends_on_existing_crm_sync_result(monkeypatch, 
         assert enquiry.requirements["callback_enquiry"]["status"] == "RECORDED"
         assert enquiry.requirements["callback_enquiry"]["customer"]["phone"] == "+919876543210"
         assert enquiry.requirements["callback_enquiry"]["idempotency_key"]
+        assert enquiry.requirements["callback_enquiry"]["communication_type"] == "phone_call"
+        assert enquiry.requirements["callback_enquiry"]["request_status"] == "pending_callback"
         retry = chat(payload, db)
         assert retry["message"] == result["message"]
         assert sync_calls == [conversation.id]

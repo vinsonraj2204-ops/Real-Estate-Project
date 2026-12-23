@@ -574,6 +574,7 @@ function ChatBubble({
       {!ownMessage && <div className="assistant-avatar small">{aiMessage ? <Sparkles size={15} /> : <Users size={15} />}</div>}
       <div className={`chat-bubble ${ownMessage ? "employee-bubble" : aiMessage ? "ai-bubble" : "customer-bubble"} ${item.bookingConfirmation ? "chat-bubble-booking-confirmation" : ""} ${item.properties?.length ? "chat-bubble-with-properties" : ""}`}>
         {aiMessage && <span className="chat-ai-label">{CHATBOT_NAME}</span>}
+        {ownMessage && item.sender_name && <span className="chat-employee-label">{item.sender_name}</span>}
         {item.role === "user" ? <div className="bubble-text">{item.content}</div> : <MarkdownMessage>{item.content}</MarkdownMessage>}
         {aiMessage && workflowActions.length > 0 && (
           <div className="booking-inline-actions team-chat-options" aria-label="Choose how to connect">

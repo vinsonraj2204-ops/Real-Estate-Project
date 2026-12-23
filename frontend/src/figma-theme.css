@@ -1865,6 +1865,17 @@ textarea:focus-visible {
   margin-bottom: 7px;
 }
 
+.chat-employee-label {
+  color: var(--agent-panel);
+  display: block;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .5px;
+  line-height: 1;
+  margin-bottom: 7px;
+  opacity: .8;
+}
+
 .chat-message-time {
   display: block;
   font-size: 10px;

@@ -2601,8 +2601,8 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                         "conversation_id": conversation_id,
                     }
                     _set_sales_communication_state(flow, "COMMUNICATION_SELECTION")
-                    sales_turn.message = "Live chat isn't available right now. Would you prefer a callback?"
-                    sales_turn.actions = [{"label": "Request a Callback", "value": "Request a Callback"}]
+                    sales_turn.message = "Live chat isn't available right now. Would you prefer a phone call?"
+                    sales_turn.actions = [{"label": "Phone Call", "value": "Phone Call"}]
                     crm_sync_status = None
                 else:
                     flow.update(
@@ -2653,7 +2653,11 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                         "conversation_id": conversation_id,
                     }
                     enquiry.lead_status = "New"
-                    sales_turn.message = "A colleague is being connected. You can continue chatting here."
+                    customer_name = enquiry.customer_name or "there"
+                    sales_turn.message = (
+                        f"Sure, {customer_name}! I'll connect you with an available property "
+                        "consultant. Please wait while we connect you."
+                    )
                 else:
                     flow.update(
                         status="complete",
@@ -2686,9 +2690,9 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                 crm_sync_status = "saved"
                 if callback_requested and not sales_turn.should_handoff:
                     sales_turn.message = (
-                        f"Thank you, {enquiry.customer_name or 'there'}! Your callback request has been "
-                        "shared with our property team. One of our colleagues will contact you at "
-                        "your preferred time.\n\nHave a great day! Is there anything else I can help you with?"
+                        f"Thanks, {enquiry.customer_name or 'there'}! Your callback details have been saved. "
+                        "The call is not scheduled yet; please wait for the property team to confirm "
+                        "availability.\n\nHave a great day! Is there anything else I can help you with?"
                     )
                 elif not sales_turn.should_handoff:
                     customer_name = enquiry.customer_name or "Thank you"
