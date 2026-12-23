@@ -1160,6 +1160,7 @@ def test_frontend_greeting_is_saved_once_and_suppresses_duplicate_reply(monkeypa
     )
 
     result = chat(ChatRequest(message="Hi", greeting_shown=True), db)
+    assert db.get(Conversation, result["conversation_id"]) is not None
     conversation_messages = db.scalars(
         select(ChatMessage)
         .where(ChatMessage.conversation_id == result["conversation_id"])

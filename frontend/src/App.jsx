@@ -13,6 +13,7 @@ import {
 import {
   createChatMessageId,
   createCustomerSessionToken,
+  isMissingConversationError,
   mergeChatMessages,
   normalizeChatMessages,
 } from "./chatHistory.js";
@@ -426,6 +427,7 @@ async function request(path, options = {}, adminKey = "") {
     const issue = new Error(message);
     issue.status = response.status;
     issue.code = typeof detail === "object" ? detail?.code : body.code;
+    issue.rawMessage = rawMessage;
     issue.conversation_id = body.conversation_id;
     issue.customer_session_token = body.customer_session_token;
     throw issue;
@@ -1141,7 +1143,7 @@ function App() {
     }
     const bookingIntent = options.startBooking !== false && isSiteVisitIntent(content);
     const firstTurn = !conversationId && !bookingFlow;
-    const requestConversationId = options.conversationId || conversationId || createChatMessageId();
+    let requestConversationId = options.conversationId || conversationId || createChatMessageId();
     const messageId = options.messageId || createChatMessageId();
     let customerSessionToken;
     try {
@@ -1160,6 +1162,7 @@ function App() {
       const openingGreeting = {
         role: "assistant",
         content: CHAT_WELCOME_MESSAGE,
+        conversation_id: requestConversationId,
         external_id: `web:${requestConversationId}:greeting`,
       };
       setMessages((old) => mergeChatMessages(old, [
@@ -1171,23 +1174,43 @@ function App() {
         {
           role: "user",
           content,
+          conversation_id: requestConversationId,
           external_id: `web:${messageId}:user`,
         },
       ]));
     }
     setSending(true);
     try {
-      const result = await request("/api/chat", {
-        method: "POST",
-        body: JSON.stringify({
-          conversation_id: requestConversationId,
-          message_id: messageId,
-          message: content,
-          customer_timezone: "Asia/Kolkata",
-          greeting_shown: firstTurn,
-          customer_session_token: customerSessionToken,
-        }),
-      });
+      let result;
+      let recoveryAttempted = false;
+      while (!result) {
+        try {
+          result = await request("/api/chat", {
+            method: "POST",
+            body: JSON.stringify({
+              ...(requestConversationId ? { conversation_id: requestConversationId } : {}),
+              ...(!recoveryAttempted ? { message_id: messageId } : {}),
+              message: content,
+              customer_timezone: "Asia/Kolkata",
+              greeting_shown: firstTurn,
+              ...(!recoveryAttempted && customerSessionToken
+                ? { customer_session_token: customerSessionToken }
+                : {}),
+            }),
+          });
+        } catch (issue) {
+          if (recoveryAttempted || !isMissingConversationError(issue)) throw issue;
+          recoveryAttempted = true;
+          const staleConversationId = requestConversationId;
+          requestConversationId = null;
+          customerSessionToken = null;
+          setMessages((old) => old.map((message) => ({
+            ...message,
+            conversation_id: message.conversation_id || staleConversationId,
+          })));
+          setConversationId(null);
+        }
+      }
       setConversationId(result.conversation_id);
       const receivedContext = result.customer_context && typeof result.customer_context === "object"
         ? Object.fromEntries(
@@ -1244,15 +1267,37 @@ function App() {
         ? savedTurnMessages.filter((message) => message.role === "user")
         : savedTurnMessages;
       const normalizedVisibleMessages = visibleTurnMessages.map((message) => {
+        let externalId = message.external_id;
+        if (!externalId && message.role === "user" && message.content === content) {
+          externalId = `web:${messageId}:user`;
+        } else if (!externalId && message.role === "assistant") {
+          if (message.content === result.message) externalId = `web:${messageId}:assistant`;
+          else if (message.content === result.followup_message) externalId = `web:${messageId}:followup`;
+        }
         if (
           selectionPrompt
-          && message.external_id === `web:${messageId}:assistant`
+          && externalId === `web:${messageId}:assistant`
         ) {
-          return { ...message, content: `${message.content}${selectionPrompt}` };
+          return {
+            ...message,
+            external_id: externalId,
+            conversation_id: message.conversation_id || result.conversation_id,
+            content: `${message.content}${selectionPrompt}`,
+          };
         }
-        return message;
+        return {
+          ...message,
+          external_id: externalId,
+          conversation_id: message.conversation_id || result.conversation_id,
+        };
       });
-      setMessages((old) => mergeChatMessages(old, normalizedVisibleMessages));
+      setMessages((old) => mergeChatMessages(old, normalizedVisibleMessages.filter((message) => (
+        message.role !== "assistant"
+        || message.content !== CHAT_WELCOME_MESSAGE
+        || !old.some((existing) => (
+          existing.role === "assistant" && existing.content === CHAT_WELCOME_MESSAGE
+        ))
+      ))));
       if (bookingIntent) {
         if (bookingProperty) {
           await startBookingFlow(

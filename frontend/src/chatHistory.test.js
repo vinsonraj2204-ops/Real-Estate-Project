@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mergeChatMessages } from "./chatHistory.js";
+import { isMissingConversationError, mergeChatMessages } from "./chatHistory.js";
 
 test("history merge preserves a long chronological transcript and property cards", () => {
   const localMessages = [];
@@ -61,4 +61,45 @@ test("history merge reconciles pre-ID local messages without losing cached cards
   assert.equal(merged.length, 1);
   assert.equal(merged[0].id, "server:8");
   assert.deepEqual(merged[0].properties, cachedCards);
+});
+
+test("stale conversation recovery only handles a conversation-not-found response", () => {
+  assert.equal(isMissingConversationError({
+    status: 404,
+    rawMessage: "Conversation not found.",
+  }), true);
+  assert.equal(isMissingConversationError({
+    status: 401,
+    rawMessage: "The customer chat session is invalid.",
+  }), false);
+  assert.equal(isMissingConversationError({
+    status: 404,
+    rawMessage: "Property not found.",
+  }), false);
+});
+
+test("messages from a recovered conversation follow the retained old conversation", () => {
+  const merged = mergeChatMessages(
+    [{
+      conversation_id: "old-conversation",
+      sequence: 20,
+      timestamp: "2026-12-23T08:00:00.000Z",
+      external_id: "web:old-message:assistant",
+      role: "assistant",
+      content: "Earlier reply",
+    }],
+    [{
+      conversation_id: "new-conversation",
+      sequence: 1,
+      timestamp: "2026-12-23T08:01:00.000Z",
+      external_id: "web:new-message:assistant",
+      role: "assistant",
+      content: "Reply in the recovered chat",
+    }],
+  );
+
+  assert.deepEqual(merged.map((message) => message.content), [
+    "Earlier reply",
+    "Reply in the recovered chat",
+  ]);
 });

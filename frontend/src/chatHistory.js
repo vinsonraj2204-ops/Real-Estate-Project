@@ -66,11 +66,31 @@ export function mergeChatMessages(current, incoming) {
   return merged.sort((first, second) => {
     const firstHasSequence = Number.isFinite(first.sequence);
     const secondHasSequence = Number.isFinite(second.sequence);
+    if (
+      first.conversation_id
+      && second.conversation_id
+      && first.conversation_id !== second.conversation_id
+    ) {
+      const firstTimestamp = Date.parse(first.timestamp);
+      const secondTimestamp = Date.parse(second.timestamp);
+      if (Number.isFinite(firstTimestamp) && Number.isFinite(secondTimestamp)) {
+        return firstTimestamp - secondTimestamp;
+      }
+      return 0;
+    }
     if (firstHasSequence && secondHasSequence) return first.sequence - second.sequence;
     if (firstHasSequence) return -1;
     if (secondHasSequence) return 1;
     return 0;
   });
+}
+
+export function isMissingConversationError(issue) {
+  return issue?.status === 404
+    && (
+      issue.code === "CONVERSATION_NOT_FOUND"
+      || /\bconversation not found\b/i.test(issue.rawMessage || issue.message || "")
+    );
 }
 
 export function createChatMessageId() {

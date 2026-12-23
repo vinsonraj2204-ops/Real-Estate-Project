@@ -294,6 +294,7 @@ def _web_chat_external_id(message_id: str | None, kind: str) -> str | None:
 def _serialize_chat_message(message: ChatMessage) -> dict[str, Any]:
     return {
         "id": message.id,
+        "conversation_id": message.conversation_id,
         "external_id": message.external_id,
         "sequence": message.id,
         "role": "assistant" if message.role == "model" else message.role,
