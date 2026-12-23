@@ -39,6 +39,32 @@ const suggestions = [
   "Find properties in Bangalore",
   "Schedule a property visit",
 ];
+const chatWelcomeSuggestions = [
+  {
+    title: "Buy a Property",
+    description: "Find a home that fits your plans.",
+    prompt: "I'm looking to buy a property",
+    icon: Home,
+  },
+  {
+    title: "Rent a Property",
+    description: "Explore rentals for your next chapter.",
+    prompt: "I'm looking to rent a property",
+    icon: Building2,
+  },
+  {
+    title: "Explore Locations",
+    description: "Discover places to put down roots.",
+    prompt: "Help me explore locations",
+    icon: MapPin,
+  },
+  {
+    title: "Schedule a Site Visit",
+    description: "Arrange a visit to a property.",
+    prompt: "I'd like to schedule a site visit",
+    icon: CalendarDays,
+  },
+];
 const statuses = ["New", "Contacted", "Qualified", "Site Visit Scheduled", "Converted", "Lost"];
 const customerSessionKey = (conversationId) => `haven:customer-chat-session:${conversationId}`;
 const CHAT_STATE_KEY = "haven:chat-state:v1";
@@ -1893,7 +1919,7 @@ function App() {
         <header className="topbar">
           <div className="topbar-left"><button className="mobile-menu" onClick={() => setMobileNav(true)} aria-label="Open menu"><Menu size={19} /></button><span className="breadcrumb">Workspace</span><span className="crumb-slash">/</span><span className="breadcrumb-current">{activeSectionName}</span></div>
           <div className="topbar-right">
-            <span className="demo-top-pill"><span />{crmInventoryStatus === "connected" ? "CRM CONNECTED" : crmInventoryStatus === "loading" ? "CHECKING CRM" : "CRM UNAVAILABLE"}</span>
+            <span className={`demo-top-pill ${crmInventoryStatus === "connected" ? "is-connected" : crmInventoryStatus === "loading" ? "is-checking" : "is-unavailable"}`}><span />{crmInventoryStatus === "connected" ? "CRM CONNECTED" : crmInventoryStatus === "loading" ? "CHECKING CRM" : "CRM UNAVAILABLE"}</span>
             <div className="topbar-divider" />
             <div className="top-avatar">H</div>
           </div>
@@ -1919,13 +1945,15 @@ function App() {
                       {isFreshChat ? (
                         <div className="chat-welcome">
                           <div className="chat-welcome-mark"><Sparkles size={27} /></div>
-                          <div className="chat-welcome-kicker">Your India-wide property concierge</div>
-                          <h2>How can I help you find your place?</h2>
-                          <p>Ask about a location, budget, or the kind of home you have in mind. ShinecoreX CRM Bot searches connected property listings and clearly identifies demo listings.</p>
+                          <div className="chat-welcome-kicker">HAVEN AI · YOUR PROPERTY CONCIERGE</div>
+                          <h2>Let&apos;s find your perfect home.</h2>
+                          <p>Tell Haven what you&apos;re looking for. Discover properties, explore locations and find a home that matches your lifestyle and budget.</p>
                           <div className="chat-welcome-prompts">
-                            {suggestions.slice(0, 3).map((prompt) => (
-                              <button key={prompt} onClick={() => sendMessage(prompt)}>
-                                <span>{prompt}</span><ArrowUpRight size={15} />
+                            {chatWelcomeSuggestions.map(({ title, description, prompt, icon: SuggestionIcon }) => (
+                              <button type="button" key={title} onClick={() => sendMessage(prompt)} aria-label={`${title}: ${description}`}>
+                                <span className="chat-welcome-prompt-icon"><SuggestionIcon size={17} /></span>
+                                <span className="chat-welcome-prompt-copy"><strong>{title}</strong><small>{description}</small></span>
+                                <ArrowUpRight size={15} className="chat-welcome-prompt-arrow" />
                               </button>
                             ))}
                           </div>
@@ -1946,7 +1974,7 @@ function App() {
                           key={item.id}
                         />
                       ))}
-                      {sending && <div className="chat-row chat-row-ai"><div className="assistant-avatar small"><Sparkles size={15} /></div><div className="typing-bubble"><span /><span /><span /></div></div>}
+                      {sending && <div className="chat-row chat-row-ai" role="status" aria-label="Haven is responding"><div className="assistant-avatar small"><Sparkles size={15} /></div><div className="typing-bubble"><span /><span /><span /></div></div>}
                     </div>
                     <button
                       type="button"

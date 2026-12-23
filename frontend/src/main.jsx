@@ -4,6 +4,7 @@ import App from "./App.jsx";
 import "./styles.css";
 import "./improvements.css";
 import "./figma-theme.css";
+import "./chat-dashboard.css";
 
 class HavenErrorBoundary extends React.Component {
   constructor(props) {
