@@ -542,6 +542,7 @@ function ChatBubble({
   onSelectBookingEdit,
   onRequestTeamChat,
   onDeclineTeamChat,
+  onWorkflowAction,
   bookingTimeLeft,
   bookingTeamChatStatus,
   bookingSubmitting,
@@ -559,6 +560,21 @@ function ChatBubble({
       <div className={`chat-bubble ${ownMessage ? "employee-bubble" : aiMessage ? "ai-bubble" : "customer-bubble"} ${item.bookingConfirmation ? "chat-bubble-booking-confirmation" : ""} ${item.properties?.length ? "chat-bubble-with-properties" : ""}`}>
         {aiMessage && <span className="chat-ai-label">{CHATBOT_NAME}</span>}
         {item.role === "user" ? <div className="bubble-text">{item.content}</div> : <MarkdownMessage>{item.content}</MarkdownMessage>}
+        {aiMessage && item.actions?.length > 0 && (
+          <div className="booking-inline-actions team-chat-options" aria-label="Choose how to connect">
+            {item.actions.map((action) => (
+              <button
+                type="button"
+                className={action.value.toLowerCase() === "phone call" ? "secondary" : ""}
+                key={action.value}
+                onClick={() => onWorkflowAction(action.value)}
+                disabled={bookingSubmitting}
+              >
+                {action.label}
+              </button>
+            ))}
+          </div>
+        )}
         {item.properties?.length > 0 && (
           <div className="chat-property-list">
             {item.properties.map((property) => <PropertyCard key={property.property_ref || `${property.source || "listing"}:${property.property_id || property.id}`} property={property} onViewDetails={onViewDetails} onRequestVisit={item.showSiteVisitAction ? onRequestVisit : undefined} />)}
@@ -686,6 +702,7 @@ function App() {
   const [customerContext, setCustomerContext] = useState(() => chatStateValue("customerContext", {}));
   const [bookingTimeLeft, setBookingTimeLeft] = useState(null);
   const [customerSessionStatus, setCustomerSessionStatus] = useState(null);
+  const [liveChatStatus, setLiveChatStatus] = useState(() => chatStateValue("liveChatStatus", null));
   const [customerChatError, setCustomerChatError] = useState("");
   const [crmRetry, setCrmRetry] = useState(false);
   const [input, setInput] = useState("");
@@ -865,7 +882,13 @@ function App() {
 
   useEffect(() => {
     try {
-      sessionStorage.setItem(CHAT_STATE_KEY, JSON.stringify({ messages, conversationId, bookingFlow, customerContext }));
+      sessionStorage.setItem(CHAT_STATE_KEY, JSON.stringify({
+        messages,
+        conversationId,
+        bookingFlow,
+        customerContext,
+        liveChatStatus,
+      }));
       if (conversationId && messages.some((message) => message.role === "user")) {
         const firstUserMessage = messages.find((message) => message.role === "user");
         const nextHistory = [
@@ -885,7 +908,7 @@ function App() {
     } catch {
       setError("This browser cannot preserve this conversation after a refresh. Continue without refreshing.");
     }
-  }, [messages, conversationId, bookingFlow, customerContext]);
+  }, [messages, conversationId, bookingFlow, customerContext, liveChatStatus]);
 
   useEffect(() => {
     if (!conversationId) return;
@@ -945,6 +968,10 @@ function App() {
       setMessages((current) => mergeChatMessages(current, restored));
       if (result.customer_context && typeof result.customer_context === "object") {
         setCustomerContext((current) => ({ ...current, ...result.customer_context }));
+      }
+      const restoredLiveChatStatus = result.requirements?.live_chat_workflow?.status;
+      if (restoredLiveChatStatus === "WAITING_FOR_EMPLOYEE") {
+        setLiveChatStatus("waiting");
       }
       setCustomerChatError("");
     }).catch((issue) => {
@@ -1058,7 +1085,13 @@ function App() {
   ]);
 
   useEffect(() => {
-    if (section !== "chat" || sending || !conversationId || customerSessionStatus !== "connected") return undefined;
+    if (
+      section !== "chat"
+      || sending
+      || !conversationId
+      || customerSessionStatus !== "connected"
+      || !["waiting", "connected"].includes(liveChatStatus)
+    ) return undefined;
     let active = true;
     let polling = false;
     const pollEmployeeMessages = async () => {
@@ -1097,6 +1130,7 @@ function App() {
           customerMessageCursor.current = received[received.length - 1].id;
         }
         if (employeeMessages.length) {
+          setLiveChatStatus("connected");
           setMessages((old) => mergeChatMessages(old, employeeMessages.map((item) => ({
               role: "employee",
               content: item.content,
@@ -1114,6 +1148,7 @@ function App() {
         if (issue.status === 401) {
           sessionStorage.removeItem(customerSessionKey(conversationId));
           setCustomerSessionStatus("unavailable");
+          setLiveChatStatus("unavailable");
         }
       } finally {
         polling = false;
@@ -1125,7 +1160,7 @@ function App() {
       active = false;
       window.clearInterval(interval);
     };
-  }, [section, sending, conversationId, customerSessionStatus]);
+  }, [section, sending, conversationId, customerSessionStatus, liveChatStatus]);
 
   async function sendMessage(text = input, options = {}) {
     const content = text.trim();
@@ -1228,6 +1263,13 @@ function App() {
       }
       setCustomerSessionStatus("connected");
       setCustomerChatError("");
+      if (result.control === "human") {
+        setLiveChatStatus("connected");
+      } else if (result.live_chat_status === "WAITING_FOR_EMPLOYEE") {
+        setLiveChatStatus("waiting");
+      } else if (result.live_chat_status === "UNAVAILABLE") {
+        setLiveChatStatus("unavailable");
+      }
       if (result.control === "human") setSection("chat");
       const responseProperties = result.properties || [];
       const hasBookableProperties = responseProperties.length > 0;
@@ -1971,6 +2013,7 @@ function App() {
             question: normalizedQuestion,
           }),
         });
+        setLiveChatStatus(result.control === "human" ? "connected" : "waiting");
         const handoffMessage = "Absolutely! Please wait for up to 2 minutes. A property specialist will join this conversation.";
         setMessages((old) => [
           ...old,
@@ -2178,6 +2221,7 @@ function App() {
     seenCustomerMessageIds.current.clear();
     setConversationId(null);
     setBookingFlow(null);
+    setLiveChatStatus(null);
     setCustomerContext({});
     setBookingTimeLeft(null);
     setCustomerSessionStatus(null);
@@ -2332,6 +2376,7 @@ function App() {
                           onSelectBookingEdit={selectBookingEdit}
                           onRequestTeamChat={requestTeamMemberChat}
                           onDeclineTeamChat={() => handleBookingFollowUp("No, thank you")}
+                          onWorkflowAction={(action) => sendMessage(action, { startBooking: false })}
                           bookingTimeLeft={bookingTimeLeft}
                           bookingTeamChatStatus={bookingFlow?.teamChatStatus}
                           bookingSubmitting={sending}

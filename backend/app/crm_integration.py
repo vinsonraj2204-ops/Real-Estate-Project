@@ -217,39 +217,6 @@ def _conversation_endpoint(base_url: str, conversation_id: str, suffix: str = ""
     return f"{base_url}/api/integrations/real-estate/conversations/{encoded_id}{suffix}"
 
 
-def get_crm_customer_messages(token: str, after_id: str | None, limit: int) -> dict:
-    configuration = _configuration()
-    if configuration is None:
-        raise CRMRequestError("CRM integration is unavailable.")
-    base_url, _ = configuration
-    query = {"limit": limit}
-    if after_id is not None:
-        query["after_id"] = after_id
-    endpoint = f"{base_url}/api/customer-chat/messages?{urllib.parse.urlencode(query)}"
-    result = _request(endpoint, "GET", token)
-    messages = result.get("data")
-    meta = result.get("meta")
-    if (
-        not isinstance(messages, list)
-        or len(messages) > limit
-        or not isinstance(meta, dict)
-        or not isinstance(meta.get("has_more"), bool)
-        or (meta.get("next_after_id") is not None and not isinstance(meta.get("next_after_id"), str))
-        or any(
-            not isinstance(message, dict)
-            or not isinstance(message.get("id"), str)
-            or not isinstance(message.get("role"), str)
-            or message["role"] not in {"customer", "employee", "assistant"}
-            or (message.get("sender_name") is not None and not isinstance(message.get("sender_name"), str))
-            or not isinstance(message.get("content"), str)
-            or not isinstance(message.get("occurred_at"), str)
-            for message in messages
-        )
-    ):
-        raise CRMRequestError("CRM returned invalid customer chat messages.")
-    return {"data": messages, "meta": meta}
-
-
 def _validate_employee_messages(messages: object, meta: object, limit: int) -> bool:
     return (
         isinstance(messages, list)

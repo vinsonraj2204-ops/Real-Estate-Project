@@ -36,7 +36,6 @@ from .crm_integration import (
     check_crm_public_booking_availability,
     create_crm_public_booking,
     get_crm_booking_human_chat_status,
-    get_crm_customer_messages,
     get_crm_conversation_state,
     get_crm_telegram_bot_username,
     import_crm_employee_messages,
@@ -117,6 +116,7 @@ def _upgrade_existing_schema(database_engine: Engine) -> None:
                 "sender_name": "VARCHAR(100)",
                 "external_id": "VARCHAR(200)",
                 "properties": "JSON",
+                "actions": "JSON",
                 "show_site_visit_action": "BOOLEAN NOT NULL DEFAULT FALSE",
                 "telegram_reply_markup": "JSON",
             }
@@ -301,6 +301,7 @@ def _serialize_chat_message(message: ChatMessage) -> dict[str, Any]:
         "content": message.content,
         "timestamp": message.created_at,
         "properties": message.properties or [],
+        "actions": message.actions or [],
         "show_site_visit_action": bool(message.show_site_visit_action),
     }
 
@@ -2489,6 +2490,11 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                         conversation_id,
                         build_handoff_summary(enquiry),
                     )
+                    if (
+                        reply_control.get("mode") != "human"
+                        and not reply_control.get("waiting_for_employee")
+                    ):
+                        raise CRMRequestError("No colleague is currently available for live chat.")
                 else:
                     reply_control = sync_crm_conversation_now(db, conversation_id)
             except CRMRequestError as error:
@@ -2499,31 +2505,51 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                 )
                 requirements = dict(enquiry.requirements or {})
                 flow = dict(requirements.get("sales_assistant") or {})
-                flow.update(status="active", step="crm_retry", crm_sync_status="failed")
+                if sales_turn.should_handoff:
+                    flow.update(status="active", step="contact_method", live_chat_status="UNAVAILABLE")
+                    sales_turn.message = "Live chat isn't available right now. Would you prefer a phone call?"
+                    sales_turn.actions = [{"label": "Phone call", "value": "phone call"}]
+                    crm_sync_status = None
+                else:
+                    flow.update(status="active", step="crm_retry", crm_sync_status="failed")
+                    if requirements.get("callback_requested"):
+                        callback_workflow = dict(requirements.get("callback_workflow") or {})
+                        callback_workflow["status"] = "RETRY_REQUIRED"
+                        requirements["callback_workflow"] = callback_workflow
+                    sales_turn.message = (
+                        "I’ve kept your enquiry details in this conversation, but the property team "
+                        "has not confirmed receipt. Please retry; I won’t mark it as "
+                        "recorded until the property team confirms."
+                    )
+                    sales_turn.retry_required = True
+                    crm_sync_status = "retry_required"
                 requirements["sales_assistant"] = flow
-                if requirements.get("callback_requested"):
-                    callback_workflow = dict(requirements.get("callback_workflow") or {})
-                    callback_workflow["status"] = "RETRY_REQUIRED"
-                    requirements["callback_workflow"] = callback_workflow
                 enquiry.requirements = requirements
-                sales_turn.message = (
-                    "I’ve kept your enquiry details in this conversation, but the property team "
-                    "has not confirmed receipt. Please retry; I won’t mark it as "
-                    "recorded until the property team confirms."
-                )
-                sales_turn.retry_required = True
-                crm_sync_status = "retry_required"
             else:
                 requirements = dict(enquiry.requirements or {})
                 flow = dict(requirements.get("sales_assistant") or {})
                 callback_requested = bool(requirements.get("callback_requested"))
-                flow.update(
-                    status="complete",
-                    step="after_callback" if callback_requested else "complete",
-                    crm_sync_status="saved",
-                )
+                if sales_turn.should_handoff:
+                    flow.update(
+                        status="active",
+                        step="live_chat",
+                        live_chat_status="WAITING",
+                        crm_sync_status="saved",
+                    )
+                    requirements["live_chat_workflow"] = {
+                        "status": "WAITING_FOR_EMPLOYEE",
+                        "conversation_id": conversation_id,
+                    }
+                    enquiry.lead_status = "New"
+                    sales_turn.message = "A colleague is being connected. You can continue chatting here."
+                else:
+                    flow.update(
+                        status="complete",
+                        step="after_callback" if callback_requested else "complete",
+                        crm_sync_status="saved",
+                    )
                 requirements["sales_assistant"] = flow
-                if callback_requested:
+                if callback_requested and not sales_turn.should_handoff:
                     callback_workflow = dict(requirements.get("callback_workflow") or {})
                     callback_workflow["status"] = "RECORDED"
                     requirements["callback_workflow"] = callback_workflow
@@ -2548,23 +2574,13 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                 enquiry.requirements = requirements
                 enquiry.lead_status = "New"
                 crm_sync_status = "saved"
-                customer_name = enquiry.customer_name or "Thank you"
-                if sales_turn.should_handoff:
-                    callback_date = requirements.get("preferred_callback_date")
-                    callback_time = requirements.get("preferred_callback_time")
-                    callback_timezone = requirements.get("preferred_callback_timezone") or payload.customer_timezone
+                if callback_requested and not sales_turn.should_handoff:
                     sales_turn.message = (
-                        f"Thank you, {customer_name}. Your enquiry has been recorded and sent to our "
-                        f"property team. Your preferred callback time is {callback_date} at "
-                        f"{callback_time} ({callback_timezone}); the team will review and confirm "
-                        "availability. Is there anything else I can help with?"
+                        "Good to know, sir! My colleague will be connecting with you on time. "
+                        "Have a good day! Do you want to know anything else, sir?"
                     )
-                elif callback_requested:
-                    sales_turn.message = (
-                        "Good to know, sir! My colleague will be connecting with you at your "
-                        "preferred time. Have a good day! Do you want to know anything else, sir?"
-                    )
-                else:
+                elif not sales_turn.should_handoff:
+                    customer_name = enquiry.customer_name or "Thank you"
                     sales_turn.message = (
                         f"Thank you, {customer_name}. Your property enquiry has been recorded. "
                         "If you’d like a consultant to call, just let me know."
@@ -2582,6 +2598,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                 content=sales_turn.message,
                 external_id=_web_chat_external_id(payload.message_id, "assistant"),
                 properties=sales_turn.properties,
+                actions=sales_turn.actions,
                 show_site_visit_action=allow_site_visit_action,
                 channel=conversation.channel or "live_chat",
                 created_at=datetime.now(timezone.utc).replace(tzinfo=None),
@@ -2604,6 +2621,18 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
         if assistant_messages:
             queue_conversation_sync(db, conversation, enquiry, assistant_messages)
         db.commit()
+        current_requirements = dict(enquiry.requirements or {})
+        live_chat_workflow = current_requirements.get("live_chat_workflow")
+        sales_assistant_state = current_requirements.get("sales_assistant")
+        live_chat_status = (
+            live_chat_workflow.get("status")
+            if isinstance(live_chat_workflow, dict)
+            else None
+        ) or (
+            sales_assistant_state.get("live_chat_status")
+            if isinstance(sales_assistant_state, dict)
+            else None
+        )
         return {
             "conversation_id": conversation_id,
             "message": sales_turn.message,
@@ -2629,6 +2658,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                 else "waiting" if reply_control.get("waiting_for_employee")
                 else "ai"
             ),
+            **({"live_chat_status": live_chat_status} if live_chat_status else {}),
             **({"crm_sync_status": crm_sync_status} if crm_sync_status else {}),
             **({"retry_available": True} if sales_turn.retry_required else {}),
             **({"customer_session_token": issued_session_token} if issued_session_token else {}),
@@ -3585,19 +3615,74 @@ def poll_customer_chat_messages(
     authorization: str | None = Header(default=None),
     after_id: str | None = Query(default=None, max_length=200),
     limit: int = Query(default=100, ge=1, le=100),
+    db: Session = Depends(get_db),
 ) -> dict:
     scheme, separator, token = (authorization or "").partition(" ")
     if scheme.lower() != "bearer" or not separator or CUSTOMER_SESSION_TOKEN_PATTERN.fullmatch(token) is None:
         raise HTTPException(status_code=401, detail="A valid customer chat session is required.")
-    try:
-        result = get_crm_customer_messages(token, after_id, limit)
-    except CRMRequestError as error:
-        if error.status in {401, 403}:
-            raise HTTPException(status_code=401, detail="The customer chat session is invalid or expired.") from error
-        if error.status == 429 or (error.status is not None and error.status >= 500) or error.status is None:
-            raise HTTPException(status_code=503, detail="Customer chat is temporarily unavailable.") from error
-        raise HTTPException(status_code=502, detail="Customer chat could not be loaded.") from error
-    return {"success": True, "data": result}
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    conversation = db.scalar(
+        select(Conversation).where(
+            Conversation.customer_session_token_hash == token_hash
+        )
+    )
+    if conversation is None:
+        raise HTTPException(
+            status_code=401,
+            detail="The customer chat session is invalid or expired.",
+        )
+    if conversation.crm_linked:
+        _import_employee_history(db, conversation.id)
+
+    employee_messages = db.scalars(
+        select(ChatMessage)
+        .where(
+            ChatMessage.conversation_id == conversation.id,
+            ChatMessage.role == "employee",
+        )
+        .order_by(ChatMessage.id)
+    ).all()
+    if after_id:
+        cursor_index = next(
+            (
+                index for index, message in enumerate(employee_messages)
+                if after_id in {
+                    message.external_id,
+                    f"haven:{message.id}",
+                    str(message.id),
+                }
+            ),
+            None,
+        )
+        if cursor_index is not None:
+            employee_messages = employee_messages[cursor_index + 1:]
+    page = employee_messages[:limit]
+    serialized_messages = [
+        {
+            "id": message.external_id or f"haven:{message.id}",
+            "external_id": message.external_id,
+            "role": "employee",
+            "sender_name": message.sender_name,
+            "content": message.content,
+            "occurred_at": message.created_at.replace(
+                tzinfo=timezone.utc
+            ).isoformat().replace("+00:00", "Z"),
+        }
+        for message in page
+    ]
+    return {
+        "success": True,
+        "data": {
+            "data": serialized_messages,
+            "meta": {
+                "has_more": len(employee_messages) > limit,
+                "next_after_id": (
+                    serialized_messages[-1]["id"]
+                    if serialized_messages else after_id
+                ),
+            },
+        },
+    }
 
 
 @app.get("/api/admin/dashboard", dependencies=[Depends(_admin_access)])

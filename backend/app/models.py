@@ -68,6 +68,7 @@ class ChatMessage(Base):
     sender_name: Mapped[str | None] = mapped_column(String(100), nullable=True)
     channel: Mapped[str] = mapped_column(String(20), default="web")
     properties: Mapped[list[dict] | None] = mapped_column(JSON, nullable=True)
+    actions: Mapped[list[dict] | None] = mapped_column(JSON, nullable=True)
     show_site_visit_action: Mapped[bool] = mapped_column(default=False)
     telegram_reply_markup: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

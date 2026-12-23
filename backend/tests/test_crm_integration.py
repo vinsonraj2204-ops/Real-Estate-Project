@@ -1175,6 +1175,63 @@ def test_chat_routes_property_location_wording_to_persisted_sales_workflow(monke
     assert enquiry.requirements["location"] == "pallavaram"
     assert enquiry.requirements["sales_assistant"]["step"] == "name"
 
+    intent = chat(ChatRequest(
+        conversation_id=greeting["conversation_id"],
+        customer_session_token=greeting["customer_session_token"],
+        message="Josh",
+    ), db)
+    assert intent["message"] == "Are you looking to buy, sell or rent in pallavaram, Josh?"
+
+
+@pytest.mark.parametrize("handoff_available", [True, False])
+def test_live_chat_handoff_confirms_only_when_crm_accepts_and_offers_phone_fallback(
+    monkeypatch, db, handoff_available,
+):
+    from backend.app import main
+
+    conversation = db.get(Conversation, "integration-conversation")
+    enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == conversation.id))
+    enquiry.customer_name = "Josh"
+    enquiry.requirements = {
+        "customer_name": "Josh",
+        "location": "Porur",
+        "customer_intent": "BUY",
+        "transaction_type": "sale",
+        "sales_assistant": {"status": "active", "step": "contact_method"},
+    }
+    db.commit()
+    monkeypatch.setattr(main, "queue_conversation_sync", lambda *_args: 1)
+    monkeypatch.setattr(
+        main,
+        "get_crm_conversation_state",
+        lambda *_args: {"mode": "ai", "version": 1, "waiting_for_employee": False},
+    )
+
+    def request_handoff(*_args):
+        if not handoff_available:
+            raise crm_integration.CRMRequestError("CRM handoff unavailable.", status=503)
+        return {"mode": "ai", "version": 1, "waiting_for_employee": True}
+
+    monkeypatch.setattr(main, "request_crm_conversation_handoff", request_handoff)
+    result = chat(ChatRequest(
+        conversation_id=conversation.id,
+        message="Live chat",
+    ), db)
+
+    if handoff_available:
+        assert result["message"] == "A colleague is being connected. You can continue chatting here."
+        assert result["control"] == "waiting"
+        assert enquiry.requirements["sales_assistant"]["step"] == "live_chat"
+        assert result["assistant_messages"][0]["actions"] == []
+        assert enquiry.lead_status == "New"
+    else:
+        assert result["message"] == "Live chat isn't available right now. Would you prefer a phone call?"
+        assert result["assistant_messages"][0]["actions"] == [
+            {"label": "Phone call", "value": "phone call"},
+        ]
+        assert result.get("retry_available") is None
+        assert enquiry.requirements["sales_assistant"]["step"] == "contact_method"
+
 
 def test_frontend_greeting_is_saved_once_and_suppresses_duplicate_reply(monkeypatch, db):
     from backend.app import main
@@ -1447,7 +1504,7 @@ def test_callback_confirmation_depends_on_existing_crm_sync_result(monkeypatch, 
     assert handoff_calls == []
     if crm_available:
         assert result["message"] == (
-            "Good to know, sir! My colleague will be connecting with you at your preferred time. "
+            "Good to know, sir! My colleague will be connecting with you on time. "
             "Have a good day! Do you want to know anything else, sir?"
         )
         assert result["crm_sync_status"] == "saved"
@@ -2511,7 +2568,7 @@ def test_existing_sqlite_schema_gets_additive_integration_columns():
         "consent_notice_version",
     }.intersection(conversation_columns)
     assert {
-        "properties", "show_site_visit_action",
+        "properties", "actions", "show_site_visit_action",
     }.issubset(message_columns)
     assert not {"provider_message_id", "delivery_status"}.intersection(message_columns)
     assert not inspect(engine).has_table("sms_inbound_events")
@@ -2821,39 +2878,58 @@ def test_outbox_retries_transient_crm_failure(db, monkeypatch):
     assert record.available_at > datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-def test_customer_message_proxy_forwards_token_only_as_bearer_auth(db, monkeypatch):
-    monkeypatch.setenv("CRM_API_URL", "https://crm.example.com")
-    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", "integration-token")
+def test_customer_chat_poll_uses_authenticated_conversation_history(monkeypatch, db):
+    from backend.app import main
+
+    conversation = db.get(Conversation, "integration-conversation")
     session_token = "B" * 43
-    message = {
-        "id": "crm-message-42",
-        "role": "employee",
-        "sender_name": "Asha",
-        "content": "I can help with that property.",
-        "occurred_at": "2026-12-09T10:00:00Z",
-    }
-    captured = {}
+    conversation.customer_session_token_hash = hashlib.sha256(
+        session_token.encode("utf-8")
+    ).hexdigest()
+    conversation.crm_linked = True
+    db.commit()
 
-    def fake_request(path, method, token):
-        captured.update(path=path, method=method, token=token)
-        return {"data": [message], "meta": {"has_more": False, "next_after_id": message["id"]}}
+    def import_history(session, conversation_id):
+        if session.scalar(select(ChatMessage.id).where(
+            ChatMessage.external_id == "crm:employee-message-1"
+        )):
+            return
+        session.add(ChatMessage(
+            conversation_id=conversation_id,
+            role="employee",
+            sender_name="Asha",
+            content="I can help with that property.",
+            external_id="crm:employee-message-1",
+            created_at=datetime(2026, 12, 23, 9, 0),
+        ))
+        session.flush()
 
-    monkeypatch.setattr(crm_integration, "_request", fake_request)
+    monkeypatch.setattr(main, "_import_employee_history", import_history)
 
     result = poll_customer_chat_messages(
         authorization=f"Bearer {session_token}",
-        after_id="haven:12",
+        after_id="crm:employee-message-0",
         limit=100,
+        db=db,
     )
 
-    assert result == {"success": True, "data": {"data": [message], "meta": {
-        "has_more": False, "next_after_id": message["id"],
-    }}}
-    assert captured["method"] == "GET"
-    assert captured["token"] == session_token
-    assert "after_id=haven%3A12" in captured["path"]
-    assert session_token not in captured["path"]
-    assert captured["path"].startswith("https://crm.example.com/api/customer-chat/messages?")
+    assert result == {
+        "success": True,
+        "data": {
+            "data": [{
+                "id": "crm:employee-message-1",
+                "external_id": "crm:employee-message-1",
+                "role": "employee",
+                "sender_name": "Asha",
+                "content": "I can help with that property.",
+                "occurred_at": "2026-12-23T09:00:00Z",
+            }],
+            "meta": {
+                "has_more": False,
+                "next_after_id": "crm:employee-message-1",
+            },
+        },
+    }
 
 
 def test_customer_message_proxy_rejects_missing_or_malformed_bearer_token(monkeypatch):

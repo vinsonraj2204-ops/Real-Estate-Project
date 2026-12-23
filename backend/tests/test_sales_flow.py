@@ -61,7 +61,7 @@ def test_missing_for_in_property_request_enters_name_then_intent_workflow(db, mo
     assert search_calls == []
 
     turn = advance_sales_conversation(db, enquiry, "Josh", "Asia/Kolkata")
-    assert turn.message == "Are you looking to sell or buy in pallavaram?"
+    assert turn.message == "Are you looking to buy, sell or rent in pallavaram, Josh?"
 
     turn = advance_sales_conversation(
         db, enquiry, "I am looking to buy", "Asia/Kolkata",
@@ -74,7 +74,55 @@ def test_missing_for_in_property_request_enters_name_then_intent_workflow(db, mo
     assert search_calls == [True]
 
     turn = advance_sales_conversation(db, enquiry, "Yes", "Asia/Kolkata")
-    assert turn.message == "May I know your availability for a call?"
+    assert turn.message == "Would you prefer a live chat or a phone call?"
+    assert turn.actions == [
+        {"label": "Live chat", "value": "Live chat"},
+        {"label": "Phone call", "value": "Phone call"},
+    ]
+    turn = advance_sales_conversation(db, enquiry, "Phone call", "Asia/Kolkata")
+    assert turn.message == "May I know your availability to call?"
+
+
+def test_missing_location_is_asked_after_name_before_intent(db, monkeypatch):
+    enquiry = enquiry_for(db)
+    monkeypatch.setattr(
+        sales_flow,
+        "search_inventory",
+        lambda *_args, **_kwargs: pytest.fail("Listings must wait until the customer chooses intent."),
+    )
+
+    turn = advance_sales_conversation(db, enquiry, "I want a property", "Asia/Kolkata")
+    assert turn.message == "Sure sir, may I know your name?"
+
+    turn = advance_sales_conversation(db, enquiry, "Josh", "Asia/Kolkata")
+    assert turn.message == "Which area or city are you interested in?"
+
+    turn = advance_sales_conversation(db, enquiry, "Porur", "Asia/Kolkata")
+    assert turn.message == "Are you looking to buy, sell or rent in Porur, Josh?"
+    assert enquiry.requirements["sales_assistant"]["step"] == "intent"
+
+
+def test_live_chat_choice_creates_handoff_request_and_keeps_enquiry_context(db):
+    enquiry = enquiry_for(db)
+    enquiry.customer_name = "Josh"
+    enquiry.requirements = {
+        "customer_name": "Josh",
+        "location": "Porur",
+        "customer_intent": "BUY",
+        "transaction_type": "sale",
+        "recommended_property_ids": ["crm-porur-1"],
+        "sales_assistant": {"status": "active", "step": "contact_method"},
+    }
+
+    turn = advance_sales_conversation(db, enquiry, "Live chat", "Asia/Kolkata")
+
+    assert turn.should_sync is True
+    assert turn.should_handoff is True
+    assert turn.message == ""
+    assert enquiry.requirements["live_chat_requested"] is True
+    assert enquiry.requirements["sales_assistant"]["step"] == "live_chat_pending"
+    assert "Josh" in turn.message or enquiry.customer_name == "Josh"
+    assert "Porur" in enquiry.summary
 
 
 def test_buyer_flow_collects_name_intent_and_searches_only_real_crm_listings(db, monkeypatch):
@@ -90,7 +138,7 @@ def test_buyer_flow_collects_name_intent_and_searches_only_real_crm_listings(db,
     assert enquiry.requirements["budget"] == 10_000_000
 
     turn = advance_sales_conversation(db, enquiry, "Josh", "Asia/Kolkata", now=now)
-    assert turn.message == "Are you looking to sell or buy in Porur?"
+    assert turn.message == "Are you looking to buy, sell or rent in Porur, Josh?"
     assert enquiry.customer_name == "Josh"
 
     search_calls = []
@@ -165,7 +213,9 @@ def test_buyer_flow_collects_name_intent_and_searches_only_real_crm_listings(db,
     assert enquiry.requirements["recommended_property_ids"] == ["crm-porur-1"]
 
     turn = advance_sales_conversation(db, enquiry, "Yes", "Asia/Kolkata", now=now)
-    assert turn.message == "May I know your availability for a call?"
+    assert turn.message == "Would you prefer a live chat or a phone call?"
+    turn = advance_sales_conversation(db, enquiry, "Phone call", "Asia/Kolkata", now=now)
+    assert turn.message == "May I know your availability to call?"
     assert enquiry.requirements["interested_property_ids"] == ["crm-porur-1"]
 
 
@@ -220,7 +270,7 @@ def test_tl_buyer_flow_includes_all_deduplicated_crm_results(db, monkeypatch):
     )
     assert turn.message == "Sure sir, may I know your name?"
     turn = advance_sales_conversation(db, enquiry, "Josh", "Asia/Kolkata", now=now)
-    assert turn.message == "Are you looking to sell or buy in Porur?"
+    assert turn.message == "Are you looking to buy, sell or rent in Porur, Josh?"
     turn = advance_sales_conversation(
         db, enquiry, "I'm looking to buy in Porur.", "Asia/Kolkata", now=now
     )
@@ -232,7 +282,9 @@ def test_tl_buyer_flow_includes_all_deduplicated_crm_results(db, monkeypatch):
     assert turn.followup_message == "Can I connect you with my colleague for a better understanding?"
 
     turn = advance_sales_conversation(db, enquiry, "Yes", "Asia/Kolkata", now=now)
-    assert turn.message == "May I know your availability for a call?"
+    assert turn.message == "Would you prefer a live chat or a phone call?"
+    turn = advance_sales_conversation(db, enquiry, "Phone call", "Asia/Kolkata", now=now)
+    assert turn.message == "May I know your availability to call?"
     turn = advance_sales_conversation(
         db,
         enquiry,
@@ -241,7 +293,7 @@ def test_tl_buyer_flow_includes_all_deduplicated_crm_results(db, monkeypatch):
         now=now,
     )
     assert "23 December 2026 at 3:00 PM IST" in turn.message
-    assert "May I have your phone number?" in turn.message
+    assert "May I know your phone number and email address?" in turn.message
     assert enquiry.requirements["selected_property_id"] == "crm-2"
 
     turn = advance_sales_conversation(
@@ -464,7 +516,7 @@ def test_callback_requests_use_asia_kolkata_even_when_customer_browser_is_elsewh
     )
 
     assert "I have your availability as 24 December 2026 at 4:00 PM IST." in turn.message
-    assert "May I have your phone number?" in turn.message
+    assert "May I know your phone number and email address?" in turn.message
     assert enquiry.requirements["preferred_callback_date"] == "2026-12-24"
     assert enquiry.requirements["preferred_callback_time"] == "16:00"
     assert enquiry.requirements["preferred_callback_at"] == "2026-12-24T10:30:00+00:00"
@@ -572,7 +624,7 @@ def test_invalid_phone_and_email_do_not_discard_previously_collected_details(db)
     db.commit()
 
     turn = advance_sales_conversation(db, enquiry, "12345", "Asia/Kolkata")
-    assert "include the country code" in turn.message
+    assert "valid 10-digit Indian mobile number" in turn.message
     assert "phone" not in enquiry.requirements
 
     turn = advance_sales_conversation(db, enquiry, "+91 98765 43210", "Asia/Kolkata")
@@ -588,6 +640,36 @@ def test_invalid_phone_and_email_do_not_discard_previously_collected_details(db)
     assert turn.should_sync is True
     assert turn.should_handoff is False
     assert enquiry.email == "josh@example.com"
+
+
+def test_combined_contact_step_keeps_valid_detail_and_reasks_only_invalid_email(db):
+    enquiry = enquiry_for(db)
+    enquiry.customer_name = "Josh"
+    enquiry.requirements = {
+        "customer_name": "Josh",
+        "location": "Porur",
+        "customer_intent": "BUY",
+        "callback_requested": True,
+        "preferred_callback_date": "2026-12-24",
+        "preferred_callback_time": "16:00",
+        "preferred_callback_at": "2026-12-24T10:30:00+00:00",
+        "preferred_callback_timezone": "Asia/Kolkata",
+        "sales_assistant": {"status": "active", "step": "contact"},
+    }
+
+    turn = advance_sales_conversation(
+        db, enquiry, "+91 98765 43210 and josh@", "Asia/Kolkata",
+    )
+
+    assert enquiry.requirements["phone"] == "+919876543210"
+    assert "email" not in enquiry.requirements
+    assert "email address doesn't look valid" in turn.message
+
+    turn = advance_sales_conversation(db, enquiry, "josh@example.com", "Asia/Kolkata")
+
+    assert turn.should_sync is True
+    assert enquiry.requirements["phone"] == "+919876543210"
+    assert enquiry.requirements["email"] == "josh@example.com"
 
 
 def test_sell_request_offers_consultant_without_searching_inventory(db, monkeypatch):

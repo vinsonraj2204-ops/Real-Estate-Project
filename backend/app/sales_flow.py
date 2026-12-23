@@ -31,6 +31,7 @@ _WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
 class SalesTurn:
     message: str
     properties: list[dict[str, Any]] = field(default_factory=list)
+    actions: list[dict[str, str]] = field(default_factory=list)
     followup_message: str | None = None
     suppress_response: bool = False
     should_sync: bool = False
@@ -135,6 +136,15 @@ def _answers_current_sales_step(text: str, step: str) -> bool:
         return bool(_extract_contact(text, awaiting_phone=True, awaiting_email=False).get("phone"))
     if step == "email":
         return bool(_extract_contact(text, awaiting_phone=False, awaiting_email=True).get("email"))
+    if step == "contact":
+        return bool(_extract_contact(
+            text,
+            awaiting_phone=False,
+            awaiting_email=False,
+            awaiting_contact=True,
+        ))
+    if step == "contact_method":
+        return bool(re.search(r"\b(?:live\s*chat|chat|phone\s*call|call)\b", text, re.IGNORECASE))
     return False
 
 
@@ -170,14 +180,24 @@ def _extract_property_preferences(text: str) -> dict[str, Any]:
     return values
 
 
-def _extract_contact(text: str, *, awaiting_phone: bool, awaiting_email: bool) -> dict[str, Any]:
+def _extract_contact(
+    text: str,
+    *,
+    awaiting_phone: bool,
+    awaiting_email: bool,
+    awaiting_contact: bool = False,
+) -> dict[str, Any]:
     result: dict[str, Any] = {}
     email = _EMAIL_PATTERN.search(text)
     if email:
         candidate = email.group(0).strip().lower()
         if len(candidate) <= 254:
             result["email"] = candidate
-    elif "@" in text or (awaiting_email and text.strip()):
+    elif (
+        "@" in text
+        or (awaiting_email and text.strip())
+        or (awaiting_contact and re.search(r"\bemail\b", text, re.IGNORECASE))
+    ):
         result["email_invalid"] = True
 
     phone_matches = list(_PHONE_PATTERN.finditer(text))
@@ -191,6 +211,12 @@ def _extract_contact(text: str, *, awaiting_phone: bool, awaiting_email: bool) -
     phone_was_requested = awaiting_phone or bool(
         re.search(r"\b(?:phone|mobile|telephone|contact number)\b", text, re.IGNORECASE)
     )
+    phone_context = _EMAIL_PATTERN.sub("", text)
+    if awaiting_contact and (
+        phone_match
+        or re.search(r"\d|phone|mobile|telephone|contact number", phone_context, re.IGNORECASE)
+    ):
+        phone_was_requested = True
     if phone_match and (phone_was_requested or phone_match.group(0).lstrip().startswith("+")):
         raw_phone = phone_match.group(0).strip()
         digits = re.sub(r"\D", "", raw_phone)
@@ -199,7 +225,7 @@ def _extract_contact(text: str, *, awaiting_phone: bool, awaiting_email: bool) -
             result["phone"] = f"+91{mobile}"
         else:
             result["phone_invalid"] = True
-    elif phone_was_requested and awaiting_phone:
+    elif phone_was_requested and (awaiting_phone or awaiting_contact):
         result["phone_invalid"] = True
     return result
 
@@ -512,11 +538,6 @@ def advance_sales_conversation(
         text,
         re.IGNORECASE,
     ))
-    affirmative_with_detail = bool(re.match(
-        r"\s*(?:yes|yeah|yep|sure|please|that would be great)\b",
-        text,
-        re.IGNORECASE,
-    ))
     negative = bool(re.fullmatch(
         r"\s*(?:no|no thanks|no thank you|not now|maybe later)[.! ]*\s*",
         text,
@@ -658,7 +679,12 @@ def advance_sales_conversation(
     ):
         requirements["seller_property_details_collected"] = True
         requirements["seller_property_details"] = text[:500]
-    contact = _extract_contact(text, awaiting_phone=step == "phone", awaiting_email=step == "email")
+    contact = _extract_contact(
+        text,
+        awaiting_phone=step == "phone",
+        awaiting_email=step == "email",
+        awaiting_contact=step == "contact",
+    )
     phone_invalid = bool(contact.pop("phone_invalid", False))
     email_invalid = bool(contact.pop("email_invalid", False))
     requirements.update(contact)
@@ -714,14 +740,48 @@ def advance_sales_conversation(
         enquiry.summary = _format_requirements_summary(requirements)
         return SalesTurn(message="", suppress_response=True)
 
+    live_chat_selected = bool(
+        step in {"consultant", "contact_method"}
+        and re.search(r"\b(?:live\s*chat|chat)\b", text, re.IGNORECASE)
+    )
+    phone_call_selected = bool(
+        step in {"consultant", "contact_method"}
+        and re.search(r"\b(?:phone\s*call|call me|call back|callback)\b", text, re.IGNORECASE)
+    )
+
+    if step == "consultant" and affirmative:
+        flow.update(status="active", step="contact_method")
+        requirements["sales_assistant"] = flow
+        enquiry.requirements = requirements
+        enquiry.category = "sales"
+        enquiry.summary = _format_requirements_summary(requirements)
+        return SalesTurn(
+            message="Would you prefer a live chat or a phone call?",
+            actions=[
+                {"label": "Live chat", "value": "Live chat"},
+                {"label": "Phone call", "value": "Phone call"},
+            ],
+        )
+
+    if step == "contact_method" and not live_chat_selected and not phone_call_selected:
+        requirements["sales_assistant"] = flow
+        enquiry.requirements = requirements
+        return SalesTurn(
+            message="Would you prefer a live chat or a phone call?",
+            actions=[
+                {"label": "Live chat", "value": "Live chat"},
+                {"label": "Phone call", "value": "Phone call"},
+            ],
+        )
+
     callback_asked = bool(re.search(
         r"\b(?:callback|call back|call me|consultant|property team|real person|human|"
-        r"speak to someone|talk to someone|connect me with)\b",
+        r"speak to someone|talk to someone|connect me with|phone call)\b",
         text,
         re.IGNORECASE,
     ))
     callback_confirmed = False
-    if callback_asked or (step == "consultant" and affirmative_with_detail):
+    if phone_call_selected or callback_asked:
         requirements["callback_requested"] = True
         requirements["callback_status"] = "CALLBACK_REQUESTED"
         if not requirements.get("interested_property_ids"):
@@ -742,6 +802,19 @@ def advance_sales_conversation(
             "preferred_callback_at": requirements.get("preferred_callback_at"),
             "timezone": _CALLBACK_TIMEZONE,
         }
+    if live_chat_selected:
+        requirements["live_chat_requested"] = True
+        requirements["live_chat_status"] = "REQUESTING"
+        flow.update(status="active", step="live_chat_pending")
+        requirements["sales_assistant"] = flow
+        enquiry.requirements = requirements
+        enquiry.category = "sales"
+        enquiry.summary = _format_requirements_summary(requirements)
+        return SalesTurn(
+            message="",
+            should_sync=True,
+            should_handoff=True,
+        )
     callback_pending = bool(requirements.get("callback_requested")) and not site_visit_requested and (
         flow.get("crm_sync_status") != "saved"
     )
@@ -790,16 +863,20 @@ def advance_sales_conversation(
             return SalesTurn(message=str(callback["clarification"]))
 
     properties: list[dict[str, Any]] = []
+    actions: list[dict[str, str]] = []
     followup_message: str | None = None
-    if not requirements.get("location"):
-        flow.update(status="active", step="location")
-        response = "Which area or city are you interested in?"
-    elif not requirements.get("customer_name") and not site_visit_requested:
+    if not requirements.get("customer_name") and not site_visit_requested:
         flow.update(status="active", step="name")
         response = "Sure sir, may I know your name?"
+    elif not requirements.get("location"):
+        flow.update(status="active", step="location")
+        response = "Which area or city are you interested in?"
     elif not requirements.get("customer_intent") and not site_visit_requested:
         flow.update(status="active", step="intent")
-        response = f"Are you looking to sell or buy in {requirements['location']}?"
+        response = (
+            f"Are you looking to buy, sell or rent in {requirements['location']}, "
+            f"{requirements['customer_name']}?"
+        )
     elif (
         not site_visit_requested
         and requirements.get("customer_intent") == "SELL"
@@ -816,11 +893,26 @@ def advance_sales_conversation(
         response = "What is your expected selling price?"
     elif callback_pending and not requirements.get("preferred_callback_at"):
         flow.update(status="active", step="callback_time")
-        response = "May I know your availability for a call?"
+        response = "May I know your availability to call?"
+    elif callback_pending and not requirements.get("phone") and not requirements.get("email"):
+        flow.update(status="active", step="contact")
+        if phone_invalid and email_invalid:
+            response = "That phone number and email address don't look valid. Please enter a valid 10-digit Indian mobile number and email address."
+        elif phone_invalid:
+            response = "That phone number doesn't look valid. Please enter a valid 10-digit Indian mobile number."
+        elif email_invalid:
+            response = "That email address doesn't look valid. Please enter a valid email address."
+        else:
+            response = (
+                f"{_format_callback_confirmation(requirements)}"
+                "May I know your phone number and email address?"
+                if callback_confirmed
+                else "May I know your phone number and email address?"
+            )
     elif callback_pending and not requirements.get("phone"):
         flow.update(status="active", step="phone")
         if phone_invalid:
-            response = "That phone number doesn't look valid. Please include the country code, for example +91 98765 43210."
+            response = "That phone number doesn't look valid. Please enter a valid 10-digit Indian mobile number."
         else:
             response = (
                 f"{_format_callback_confirmation(requirements)}May I have your phone number?"
@@ -961,5 +1053,6 @@ def advance_sales_conversation(
     return SalesTurn(
         message=response,
         properties=properties,
+        actions=actions,
         followup_message=followup_message,
     )

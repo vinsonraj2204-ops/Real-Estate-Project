@@ -13,6 +13,7 @@ export function normalizeChatMessages(items) {
       sequence: item.sequence ?? (typeof item.id === "number" ? item.id : undefined),
       timestamp: item.timestamp || item.occurred_at || item.created_at || new Date().toISOString(),
       properties: Array.isArray(item.properties) ? item.properties : [],
+      actions: Array.isArray(item.actions) ? item.actions : [],
       showSiteVisitAction: item.showSiteVisitAction ?? item.show_site_visit_action ?? false,
     };
   });
@@ -58,6 +59,7 @@ export function mergeChatMessages(current, incoming) {
         ? previous.content
         : message.content,
       properties: message.properties.length ? message.properties : previous.properties,
+      actions: message.actions.length ? message.actions : previous.actions,
       showSiteVisitAction: message.showSiteVisitAction || previous.showSiteVisitAction,
       sendFailed: false,
     };
