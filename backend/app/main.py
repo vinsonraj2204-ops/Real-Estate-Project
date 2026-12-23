@@ -183,6 +183,7 @@ class ChatRequest(BaseModel):
     conversation_id: str | None = None
     message_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,120}$")
     message: str = Field(min_length=1, max_length=4000)
+    selected_property_ref: str | None = Field(default=None, min_length=1, max_length=200)
     customer_session_token: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{43}$")
     customer_timezone: str = Field(default="Asia/Kolkata", min_length=1, max_length=80)
     greeting_shown: bool = False
@@ -284,7 +285,19 @@ def _chat_customer_context(enquiry: Enquiry) -> dict[str, str | None]:
         "name": enquiry.customer_name or requirements.get("customer_name"),
         "phone": enquiry.phone or requirements.get("phone"),
         "email": enquiry.email or requirements.get("email"),
+        "selected_property_id": requirements.get("selected_property_id"),
+        "selected_property_ref": requirements.get("selected_property_ref"),
     }
+
+
+def _set_sales_communication_state(flow: dict[str, Any], state: str) -> None:
+    history = flow.get("communication_state_history")
+    if not isinstance(history, list):
+        history = []
+    if not history or history[-1] != state:
+        history.append(state)
+    flow["communication_state"] = state
+    flow["communication_state_history"] = history[-12:]
 
 
 def _web_chat_external_id(message_id: str | None, kind: str) -> str | None:
@@ -1612,7 +1625,7 @@ def _handle_telegram_flow(
             _set_telegram_flow(enquiry, None)
             db.commit()
         return (
-            "Hi! Welcome to HAVEN.\n\n"
+            "Hi! Welcome to HAVEN Real Estate.\n\n"
             "I'm your real estate assistant.\n\n"
             "I can help you explore properties, check your bookings, schedule site visits and connect with our sales team.\n\n"
             "May I know your name?",
@@ -2347,7 +2360,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
         opening_greeting = ChatMessage(
             conversation_id=conversation_id,
             role="model",
-            content="Hi, I am from HAVEN Real Estate. How can I help you today?",
+            content="Hi! Welcome to HAVEN Real Estate. How can I help you today?",
             external_id=opening_external_id,
             channel=conversation.channel or "live_chat",
             created_at=datetime.now(timezone.utc).replace(tzinfo=None),
@@ -2445,7 +2458,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                 "customer_context": _chat_customer_context(enquiry),
                 **({"customer_session_token": issued_session_token} if issued_session_token else {}),
             }
-        answer = "Hi, I am from HAVEN Real Estate. How can I help you today?"
+        answer = "Hi! Welcome to HAVEN Real Estate. How can I help you today?"
         assistant_message = ChatMessage(
             conversation_id=conversation_id,
             role="model",
@@ -2478,6 +2491,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
         enquiry,
         payload.message.strip(),
         payload.customer_timezone,
+        selected_property_ref=payload.selected_property_ref,
     )
     if sales_turn is not None:
         crm_sync_status = None
@@ -2506,16 +2520,43 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                 requirements = dict(enquiry.requirements or {})
                 flow = dict(requirements.get("sales_assistant") or {})
                 if sales_turn.should_handoff:
-                    flow.update(status="active", step="contact_method", live_chat_status="UNAVAILABLE")
+                    flow.update(
+                        status="active",
+                        step="communication_selection",
+                        live_chat_status="UNAVAILABLE",
+                    )
+                    requirements["live_chat_status"] = "UNAVAILABLE"
+                    requirements["live_chat_workflow"] = {
+                        "status": "UNAVAILABLE",
+                        "conversation_id": conversation_id,
+                    }
+                    _set_sales_communication_state(flow, "COMMUNICATION_SELECTION")
                     sales_turn.message = "Live chat isn't available right now. Would you prefer a phone call?"
                     sales_turn.actions = [{"label": "Phone call", "value": "phone call"}]
                     crm_sync_status = None
                 else:
-                    flow.update(status="active", step="crm_retry", crm_sync_status="failed")
+                    flow.update(
+                        status="active",
+                        step="crm_retry",
+                        crm_sync_status="failed",
+                    )
+                    _set_sales_communication_state(flow, "PHONE_CALLBACK_SUBMISSION")
                     if requirements.get("callback_requested"):
                         callback_workflow = dict(requirements.get("callback_workflow") or {})
                         callback_workflow["status"] = "RETRY_REQUIRED"
                         requirements["callback_workflow"] = callback_workflow
+                        callback_enquiry = dict(requirements.get("callback_enquiry") or {})
+                        callback_enquiry["status"] = "RETRY_REQUIRED"
+                        requirements["callback_enquiry"] = callback_enquiry
+                        callback_requests = requirements.get("callback_requests")
+                        if isinstance(callback_requests, list):
+                            requirements["callback_requests"] = [
+                                callback_enquiry
+                                if isinstance(item, dict)
+                                and item.get("request_id") == callback_enquiry.get("request_id")
+                                else item
+                                for item in callback_requests
+                            ]
                     sales_turn.message = (
                         "I’ve kept your enquiry details in this conversation, but the property team "
                         "has not confirmed receipt. Please retry; I won’t mark it as "
@@ -2536,6 +2577,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                         live_chat_status="WAITING",
                         crm_sync_status="saved",
                     )
+                    _set_sales_communication_state(flow, "LIVE_CHAT_HANDOVER")
                     requirements["live_chat_workflow"] = {
                         "status": "WAITING_FOR_EMPLOYEE",
                         "conversation_id": conversation_id,
@@ -2548,36 +2590,35 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                         step="after_callback" if callback_requested else "complete",
                         crm_sync_status="saved",
                     )
+                    _set_sales_communication_state(
+                        flow,
+                        "COMPLETED" if callback_requested else "AI_CONVERSATION",
+                    )
                 requirements["sales_assistant"] = flow
                 if callback_requested and not sales_turn.should_handoff:
                     callback_workflow = dict(requirements.get("callback_workflow") or {})
                     callback_workflow["status"] = "RECORDED"
                     requirements["callback_workflow"] = callback_workflow
-                    requirements["callback_enquiry"] = {
-                        "status": "RECORDED",
-                        "source": conversation.channel or "live_chat",
-                        "conversation_id": conversation_id,
-                        "customer": {
-                            "name": enquiry.customer_name,
-                            "phone": enquiry.phone,
-                            "email": enquiry.email,
-                        },
-                        "location": requirements.get("location"),
-                        "intent": requirements.get("customer_intent"),
-                        "interested_property_ids": requirements.get("interested_property_ids", []),
-                        "interested_property_refs": requirements.get("interested_property_refs", []),
-                        "preferred_callback_date": requirements.get("preferred_callback_date"),
-                        "preferred_callback_time": requirements.get("preferred_callback_time"),
-                        "preferred_callback_at": requirements.get("preferred_callback_at"),
-                        "timezone": requirements.get("preferred_callback_timezone"),
-                    }
+                    callback_enquiry = dict(requirements.get("callback_enquiry") or {})
+                    callback_enquiry["status"] = "RECORDED"
+                    requirements["callback_enquiry"] = callback_enquiry
+                    callback_requests = requirements.get("callback_requests")
+                    if isinstance(callback_requests, list):
+                        requirements["callback_requests"] = [
+                            callback_enquiry
+                            if isinstance(item, dict)
+                            and item.get("request_id") == callback_enquiry.get("request_id")
+                            else item
+                            for item in callback_requests
+                        ]
                 enquiry.requirements = requirements
                 enquiry.lead_status = "New"
                 crm_sync_status = "saved"
                 if callback_requested and not sales_turn.should_handoff:
                     sales_turn.message = (
-                        "Good to know, sir! My colleague will be connecting with you on time. "
-                        "Have a good day! Do you want to know anything else, sir?"
+                        f"Thank you, {enquiry.customer_name or 'there'}! Your callback request has been "
+                        "shared with our property team. One of our colleagues will contact you at "
+                        "your preferred time.\n\nHave a great day! Is there anything else I can help you with?"
                     )
                 elif not sales_turn.should_handoff:
                     customer_name = enquiry.customer_name or "Thank you"
@@ -2611,6 +2652,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                 role="model",
                 content=sales_turn.followup_message,
                 external_id=_web_chat_external_id(payload.message_id, "followup"),
+                actions=sales_turn.followup_actions,
                 channel=conversation.channel or "live_chat",
                 created_at=datetime.now(timezone.utc).replace(tzinfo=None),
             )
@@ -2638,6 +2680,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
             "message": sales_turn.message,
             "properties": sales_turn.properties,
             **({"followup_message": sales_turn.followup_message} if sales_turn.followup_message else {}),
+            **({"followup_actions": sales_turn.followup_actions} if sales_turn.followup_actions else {}),
             "messages": _serialize_chat_turn(opening_messages, user_message, assistant_messages),
             "assistant_messages": [
                 _serialize_chat_message(item)

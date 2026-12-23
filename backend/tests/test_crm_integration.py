@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import create_engine, inspect, select, text
+from sqlalchemy import create_engine, func, inspect, select, text
 from sqlalchemy.orm import sessionmaker
 
 from backend.app import crm_integration
@@ -758,7 +758,10 @@ def test_returning_telegram_conversation_to_ai_clears_pending_flow_state(monkeyp
 def test_chat_does_not_import_crm_history_before_the_conversation_is_synced(monkeypatch, db):
     requested_paths = []
     monkeypatch.setattr(crm_integration, "_configuration", lambda: ("https://crm.example.com", "token"))
-    monkeypatch.setattr("backend.app.main.advance_sales_conversation", lambda *args: None)
+    monkeypatch.setattr(
+        "backend.app.main.advance_sales_conversation",
+        lambda *args, **kwargs: None,
+    )
 
     def fake_request(path, method, token, *args, **kwargs):
         requested_paths.append(path)
@@ -1139,7 +1142,7 @@ def test_chat_uses_the_approved_first_greeting_once(monkeypatch, db):
         db,
     )
 
-    assert greeting["message"] == "Hi, I am from HAVEN Real Estate. How can I help you today?"
+    assert greeting["message"] == "Hi! Welcome to HAVEN Real Estate. How can I help you today?"
     assert greeting["response_role"] == "assistant"
     assert followup["message"] == "Welcome back. What can I help you with?"
 
@@ -1166,7 +1169,7 @@ def test_chat_routes_property_location_wording_to_persisted_sales_workflow(monke
         message="i am looking property in pallavaram",
     ), db)
 
-    assert greeting["message"] == "Hi, I am from HAVEN Real Estate. How can I help you today?"
+    assert greeting["message"] == "Hi! Welcome to HAVEN Real Estate. How can I help you today?"
     assert result["message"] == "Sure sir, may I know your name?"
     assert result["properties"] == []
     enquiry = db.scalar(
@@ -1192,12 +1195,14 @@ def test_live_chat_handoff_confirms_only_when_crm_accepts_and_offers_phone_fallb
     conversation = db.get(Conversation, "integration-conversation")
     enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == conversation.id))
     enquiry.customer_name = "Josh"
+    enquiry.email = "josh@example.com"
     enquiry.requirements = {
         "customer_name": "Josh",
+        "email": "josh@example.com",
         "location": "Porur",
         "customer_intent": "BUY",
         "transaction_type": "sale",
-        "sales_assistant": {"status": "active", "step": "contact_method"},
+        "sales_assistant": {"status": "active", "step": "communication_selection"},
     }
     db.commit()
     monkeypatch.setattr(main, "queue_conversation_sync", lambda *_args: 1)
@@ -1215,7 +1220,7 @@ def test_live_chat_handoff_confirms_only_when_crm_accepts_and_offers_phone_fallb
     monkeypatch.setattr(main, "request_crm_conversation_handoff", request_handoff)
     result = chat(ChatRequest(
         conversation_id=conversation.id,
-        message="Live chat",
+        message=        "Live Chat",
     ), db)
 
     if handoff_available:
@@ -1230,7 +1235,7 @@ def test_live_chat_handoff_confirms_only_when_crm_accepts_and_offers_phone_fallb
             {"label": "Phone call", "value": "phone call"},
         ]
         assert result.get("retry_available") is None
-        assert enquiry.requirements["sales_assistant"]["step"] == "contact_method"
+        assert enquiry.requirements["sales_assistant"]["step"] == "communication_selection"
 
 
 def test_frontend_greeting_is_saved_once_and_suppresses_duplicate_reply(monkeypatch, db):
@@ -1260,7 +1265,7 @@ def test_frontend_greeting_is_saved_once_and_suppresses_duplicate_reply(monkeypa
     assert result["suppress_response"] is True
     assert [message.role for message in conversation_messages] == ["model", "user"]
     assert conversation_messages[0].content == (
-        "Hi, I am from HAVEN Real Estate. How can I help you today?"
+        "Hi! Welcome to HAVEN Real Estate. How can I help you today?"
     )
     assert len(sync_batches[0]) == 2
 
@@ -1279,10 +1284,16 @@ def test_sales_followup_is_a_separate_persisted_assistant_turn(monkeypatch, db):
     monkeypatch.setattr(
         main,
         "advance_sales_conversation",
-        lambda *_args: SalesTurn(
+        lambda *_args, **_kwargs: SalesTurn(
             message="Here are some matching properties.",
             properties=[{"property_id": "listing-1", "demo_data": False}],
-            followup_message="Would you like me to connect you with my colleague for a better understanding?",
+            followup_message=(
+                "Would you like to connect with our property team through Live Chat or Phone Call?"
+            ),
+            followup_actions=[
+                {"label": "Live Chat", "value": "Live Chat"},
+                {"label": "Phone Call", "value": "Phone Call"},
+            ],
         ),
     )
 
@@ -1295,13 +1306,59 @@ def test_sales_followup_is_a_separate_persisted_assistant_turn(monkeypatch, db):
     ).all()
 
     assert result["followup_message"] == (
-        "Would you like me to connect you with my colleague for a better understanding?"
+        "Would you like to connect with our property team through Live Chat or Phone Call?"
     )
+    assert result["followup_actions"] == [
+        {"label": "Live Chat", "value": "Live Chat"},
+        {"label": "Phone Call", "value": "Phone Call"},
+    ]
     assert [message.content for message in reversed(latest_messages)] == [
         "Find Porur homes",
         "Here are some matching properties.",
         result["followup_message"],
     ]
+
+
+def test_chat_property_selection_is_validated_and_persisted(monkeypatch, db):
+    from backend.app import main
+
+    conversation = db.get(Conversation, "integration-conversation")
+    enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == conversation.id))
+    enquiry.customer_name = "Josh"
+    enquiry.requirements = {
+        "customer_name": "Josh",
+        "location": "Porur",
+        "customer_intent": "BUY",
+        "recommended_properties": [{
+            "property_id": "crm-porur-1",
+            "property_ref": "crm:crm-porur-1",
+            "name": "Porur Heights",
+        }],
+        "sales_assistant": {"status": "active", "step": "communication_selection"},
+    }
+    db.commit()
+    monkeypatch.setattr(main, "queue_conversation_sync", lambda *_args: 1)
+    monkeypatch.setattr(
+        main,
+        "get_crm_conversation_state",
+        lambda *_args: {"mode": "ai", "version": 1, "waiting_for_employee": False},
+    )
+    monkeypatch.setattr(
+        main,
+        "generate_response",
+        lambda *_args: pytest.fail("A selection should remain in the sales workflow."),
+    )
+
+    result = chat(ChatRequest(
+        conversation_id=conversation.id,
+        message="I'd like to select this property.",
+        selected_property_ref="crm:crm-porur-1",
+    ), db)
+
+    assert result["message"] == "I've noted Porur Heights as your selected property."
+    assert result["customer_context"]["selected_property_ref"] == "crm:crm-porur-1"
+    assert enquiry.requirements["selected_property_id"] == "crm-porur-1"
+    assert enquiry.requirements["interested_property_ids"] == ["crm-porur-1"]
 
 
 def test_chat_send_retry_reuses_saved_user_and_property_card_messages(monkeypatch, db):
@@ -1322,7 +1379,11 @@ def test_chat_send_retry_reuses_saved_user_and_property_card_messages(monkeypatc
         "get_crm_conversation_state",
         lambda *_args: {"mode": "ai", "version": 1, "waiting_for_employee": False},
     )
-    monkeypatch.setattr(main, "advance_sales_conversation", lambda *_args: None)
+    monkeypatch.setattr(
+        main,
+        "advance_sales_conversation",
+        lambda *_args, **_kwargs: None,
+    )
     monkeypatch.setattr(main, "generate_response", lambda *_args: ("A CRM listing.", [property_card]))
     payload = ChatRequest(
         conversation_id=conversation.id,
@@ -1484,6 +1545,9 @@ def test_callback_confirmation_depends_on_existing_crm_sync_result(monkeypatch, 
 
     def sync(_db, conversation_id):
         sync_calls.append(conversation_id)
+        callback = enquiry.requirements["callback_enquiry"]
+        assert callback["status"] == "SUBMITTING"
+        assert callback["request_id"] == callback["idempotency_key"]
         if not crm_available:
             raise crm_integration.CRMRequestError("CRM unavailable.")
         return {"mode": "ai", "waiting_for_employee": False}
@@ -1495,30 +1559,44 @@ def test_callback_confirmation_depends_on_existing_crm_sync_result(monkeypatch, 
     monkeypatch.setattr(main, "sync_crm_conversation_now", sync)
     monkeypatch.setattr(main, "request_crm_conversation_handoff", handoff)
 
-    result = chat(
-        ChatRequest(conversation_id=conversation.id, message="Thanks"),
-        db,
+    payload = ChatRequest(
+        conversation_id=conversation.id,
+        message_id="callback-submit-1",
+        message="Thanks",
+        customer_session_token="B" * 43,
     )
+    result = chat(payload, db)
 
     assert sync_calls == [conversation.id]
     assert handoff_calls == []
     if crm_available:
         assert result["message"] == (
-            "Good to know, sir! My colleague will be connecting with you on time. "
-            "Have a good day! Do you want to know anything else, sir?"
+            "Thank you, Josh! Your callback request has been shared with our property team. "
+            "One of our colleagues will contact you at your preferred time.\n\n"
+            "Have a great day! Is there anything else I can help you with?"
         )
         assert result["crm_sync_status"] == "saved"
         assert result["control"] == "ai"
         assert enquiry.requirements["sales_assistant"]["step"] == "after_callback"
         assert enquiry.requirements["callback_enquiry"]["status"] == "RECORDED"
         assert enquiry.requirements["callback_enquiry"]["customer"]["phone"] == "+919876543210"
+        assert enquiry.requirements["callback_enquiry"]["idempotency_key"]
+        retry = chat(payload, db)
+        assert retry["message"] == result["message"]
+        assert sync_calls == [conversation.id]
+        assert db.scalar(
+            select(func.count(ChatMessage.id)).where(
+                ChatMessage.conversation_id == conversation.id,
+                ChatMessage.external_id == "web:callback-submit-1:user",
+            )
+        ) == 1
     else:
         assert "has not confirmed receipt" in result["message"]
-        assert "My colleague will connect with you" not in result["message"]
+        assert "Your callback request has been shared" not in result["message"]
         assert result["crm_sync_status"] == "retry_required"
         assert result["retry_available"] is True
         assert enquiry.requirements["sales_assistant"]["crm_sync_status"] == "failed"
-        assert "callback_enquiry" not in enquiry.requirements
+        assert enquiry.requirements["callback_enquiry"]["status"] == "RETRY_REQUIRED"
 
 
 def test_channel_ingress_is_authenticated_and_idempotent(monkeypatch, db):

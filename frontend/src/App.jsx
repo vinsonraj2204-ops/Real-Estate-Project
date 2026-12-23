@@ -33,7 +33,7 @@ const API_BASE = configuredApiBase
     : "";
 const BOOKING_ORGANIZATION_ID = import.meta.env.VITE_PUBLIC_ORGANIZATION_ID?.trim() || "";
 const CHATBOT_NAME = "HAVEN";
-const CHAT_WELCOME_MESSAGE = "Hi, I am from HAVEN Real Estate. How can I help you today?";
+const CHAT_WELCOME_MESSAGE = "Hi! Welcome to HAVEN Real Estate. How can I help you today?";
 const TELEGRAM_USERNAME = "@SHINECOREX_CRM_BOT";
 const TELEGRAM_LINK = "https://t.me/SHINECOREX_CRM_BOT";
 const initialMessages = [];
@@ -435,7 +435,7 @@ async function request(path, options = {}, adminKey = "") {
   return response.json();
 }
 
-function PropertyCard({ property, onViewDetails, onRequestVisit }) {
+function PropertyCard({ property, onViewDetails, onRequestVisit, onSelectProperty, isSelected = false }) {
   const isPlot = /\b(?:plot|land)\b/i.test(property.property_type || "");
   const isDemoListing = property.demo_data === true || property.source === "haven_demo";
   return (
@@ -467,6 +467,16 @@ function PropertyCard({ property, onViewDetails, onRequestVisit }) {
         </div>
         <div className="property-card-actions">
           {onViewDetails && <button className="property-details-link" onClick={() => onViewDetails(property)}>View Details <ArrowUpRight size={14} /></button>}
+          {onSelectProperty && (
+            <button
+              className="property-details-link"
+              type="button"
+              onClick={() => onSelectProperty(property)}
+              disabled={isSelected}
+            >
+              {isSelected ? "Selected" : "Select property"}
+            </button>
+          )}
           {onRequestVisit && (
             <button className="property-visit-link" type="button" onClick={() => onRequestVisit(property)}>
               <CalendarDays size={14} /> Book Site Visit
@@ -543,6 +553,8 @@ function ChatBubble({
   onRequestTeamChat,
   onDeclineTeamChat,
   onWorkflowAction,
+  onSelectProperty,
+  selectedPropertyRef,
   bookingTimeLeft,
   bookingTeamChatStatus,
   bookingSubmitting,
@@ -550,6 +562,9 @@ function ChatBubble({
   const sender = chatMessageSender(item);
   const ownMessage = sender === "employee";
   const aiMessage = sender === "assistant";
+  const workflowActions = (item.actions || []).filter(
+    (action) => action.type !== "property_selection",
+  );
   const telegramBotUsername = String(item.bookingConfirmation?.telegramBotUsername || "").replace(/^@/, "");
   const telegramBotLink = /^[A-Za-z0-9_]{5,32}$/.test(telegramBotUsername)
     ? `https://t.me/${telegramBotUsername}?start=booking_lookup`
@@ -560,9 +575,9 @@ function ChatBubble({
       <div className={`chat-bubble ${ownMessage ? "employee-bubble" : aiMessage ? "ai-bubble" : "customer-bubble"} ${item.bookingConfirmation ? "chat-bubble-booking-confirmation" : ""} ${item.properties?.length ? "chat-bubble-with-properties" : ""}`}>
         {aiMessage && <span className="chat-ai-label">{CHATBOT_NAME}</span>}
         {item.role === "user" ? <div className="bubble-text">{item.content}</div> : <MarkdownMessage>{item.content}</MarkdownMessage>}
-        {aiMessage && item.actions?.length > 0 && (
+        {aiMessage && workflowActions.length > 0 && (
           <div className="booking-inline-actions team-chat-options" aria-label="Choose how to connect">
-            {item.actions.map((action) => (
+            {workflowActions.map((action) => (
               <button
                 type="button"
                 className={action.value.toLowerCase() === "phone call" ? "secondary" : ""}
@@ -577,7 +592,22 @@ function ChatBubble({
         )}
         {item.properties?.length > 0 && (
           <div className="chat-property-list">
-            {item.properties.map((property) => <PropertyCard key={property.property_ref || `${property.source || "listing"}:${property.property_id || property.id}`} property={property} onViewDetails={onViewDetails} onRequestVisit={item.showSiteVisitAction ? onRequestVisit : undefined} />)}
+            {item.properties.map((property) => {
+              const propertyRef = property.property_ref;
+              const canSelect = item.actions?.some((action) => (
+                action.type === "property_selection" && action.value === propertyRef
+              ));
+              return (
+                <PropertyCard
+                  key={propertyRef || `${property.source || "listing"}:${property.property_id || property.id}`}
+                  property={property}
+                  onViewDetails={onViewDetails}
+                  onRequestVisit={item.showSiteVisitAction ? onRequestVisit : undefined}
+                  onSelectProperty={canSelect ? onSelectProperty : undefined}
+                  isSelected={selectedPropertyRef === propertyRef}
+                />
+              );
+            })}
           </div>
         )}
         {item.bookingSummary && (
@@ -1226,6 +1256,9 @@ function App() {
               ...(requestConversationId ? { conversation_id: requestConversationId } : {}),
               ...(!recoveryAttempted ? { message_id: messageId } : {}),
               message: content,
+              ...(options.selectedPropertyRef
+                ? { selected_property_ref: options.selectedPropertyRef }
+                : {}),
               customer_timezone: "Asia/Kolkata",
               greeting_shown: firstTurn,
               ...(!recoveryAttempted && customerSessionToken
@@ -1376,6 +1409,7 @@ function App() {
           startBooking: options.startBooking,
           skipBookingFollowUp: options.skipBookingFollowUp,
           suppressChatResponse: options.suppressChatResponse,
+          selectedPropertyRef: options.selectedPropertyRef,
         },
       });
       setError(issue.message);
@@ -2377,6 +2411,14 @@ function App() {
                           onRequestTeamChat={requestTeamMemberChat}
                           onDeclineTeamChat={() => handleBookingFollowUp("No, thank you")}
                           onWorkflowAction={(action) => sendMessage(action, { startBooking: false })}
+                          onSelectProperty={(property) => sendMessage(
+                            "I'd like to select this property.",
+                            {
+                              startBooking: false,
+                              selectedPropertyRef: property.property_ref,
+                            },
+                          )}
+                          selectedPropertyRef={customerContext.selected_property_ref}
                           bookingTimeLeft={bookingTimeLeft}
                           bookingTeamChatStatus={bookingFlow?.teamChatStatus}
                           bookingSubmitting={sending}
