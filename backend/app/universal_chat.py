@@ -37,8 +37,8 @@ COMPLETED = "COMPLETED"
 
 PHONE_ACTIONS = [{"label": "Phone Call", "value": "Phone Call"}]
 COMMUNICATION_ACTIONS = [
-    {"label": "Live Chat", "value": "Live Chat"},
-    {"label": "Phone Call", "value": "Phone Call"},
+    {"label": "Start Live Chat", "value": "Live Chat"},
+    {"label": "Request a Callback", "value": "Request a Callback"},
 ]
 YES_NO_ACTIONS = [
     {"label": "Yes", "value": "Yes"},
@@ -60,7 +60,9 @@ def _plain_name(text: str) -> str | None:
     if 1 <= len(words) <= 4 and not any(
         word.casefold() in {
             "hi", "hello", "looking", "buy", "buying", "sell", "selling",
-            "rent", "renting", "lease", "property", "apartment", "porur",
+            "rent", "renting", "lease", "property", "properties", "apartment",
+            "flat", "house", "home", "villa", "land", "plot", "commercial",
+            "want", "need", "searching", "find", "for", "in", "near",
         }
         for word in words
     ):
@@ -99,6 +101,8 @@ def _search_filters(requirements: dict[str, Any]) -> dict[str, Any]:
         "property_type": requirements.get("property_type"),
         "bhk": requirements.get("bhk"),
         "max_budget": requirements.get("budget"),
+        "min_area": requirements.get("min_area"),
+        "max_area": requirements.get("max_area"),
         "furnishing": requirements.get("furnishing"),
         "amenities": requirements.get("amenities"),
     }
@@ -145,7 +149,7 @@ def _is_greeting(text: str) -> bool:
 
 def _is_human_request(text: str) -> bool:
     return bool(re.search(
-        r"\b(?:speak|talk|connect|contact|hand ?over)\b.{0,40}\b(?:someone|person|employee|colleague|team|specialist|human)\b"
+        r"\b(?:speak|talk|connect|contact|hand ?over)\b.{0,40}\b(?:someone|person|employee|colleague|team|specialist|consultant|human|agent)\b"
         r"|^.{0,30}\b(?:live chat|callback|call me)\b",
         text,
         re.IGNORECASE,
@@ -288,14 +292,42 @@ def advance_universal_chat(
         requirements["customer_type"] = customer_type
         requirements["transaction_type"] = transaction_type
 
-    location = _extract_location(text, state in {COLLECT_LOCATION, GREETING})
+    location = _extract_location(text, False)
+    if (
+        location is None
+        and state == COLLECT_LOCATION
+        and intent is None
+        and not re.search(
+            r"\b(?:want|need|looking|searching|find|buy|buying|sell|selling|rent|rental|renting|lease|"
+            r"property|properties|home|house|apartment|flat|villa|plot|land|commercial|bhk|budget)\b",
+            text,
+            re.IGNORECASE,
+        )
+        and not re.search(
+            r"\b(?:lakhs?|crores?|under|below|up to|budget)\b",
+            text,
+            re.IGNORECASE,
+        )
+    ):
+        location = _plain_location(text)
     if location:
         requirements["location"] = _normalize_location(location)
 
     preferences = _extract_property_preferences(text, current_step=None)
-    for key in ("property_type", "bhk", "budget", "furnishing", "amenities"):
+    for key in (
+        "property_type",
+        "bhk",
+        "budget",
+        "min_area",
+        "max_area",
+        "furnishing",
+        "amenities",
+        "additional_requirements",
+    ):
         if key in preferences:
             requirements[key] = preferences[key]
+    if intent == "SELL" and "budget" in preferences:
+        requirements["seller_expected_price"] = preferences["budget"]
     if preferences.get("property_type_flexible"):
         requirements.pop("property_type", None)
     if preferences.get("bhk_flexible"):
@@ -303,19 +335,24 @@ def advance_universal_chat(
     if preferences.get("budget_flexible"):
         requirements.pop("budget", None)
 
-    name = _plain_name(text) if state in {COLLECT_NAME, GREETING} else None
+    name = _extract_name(text, state == COLLECT_NAME)
+    if name is None and state == COLLECT_NAME:
+        name = _plain_name(text)
     if name:
         requirements["customer_name"] = name
         enquiry.customer_name = name
 
     if _is_greeting(text):
         if state == GREETING:
-            flow["state"] = COLLECT_LOCATION
+            flow["state"] = COLLECT_NAME
             requirements["universal_chat"] = flow
             enquiry.requirements = requirements
             return SalesTurn(
                 message="Hi! Welcome to HAVEN. How can I help you today?",
+                followup_message="May I know your name, please?",
             )
+        if state == COLLECT_NAME:
+            return SalesTurn(message="May I know your name, please?")
         return None
 
     if _is_property_details(text):
@@ -365,7 +402,23 @@ def advance_universal_chat(
             actions=PHONE_ACTIONS,
         )
 
-    if _is_human_request(text) or _is_live_chat(text):
+    if _is_human_request(text) and not _is_live_chat(text) and not _is_phone_call(text):
+        flow["state"] = SELECT_COMMUNICATION
+        requirements["universal_chat"] = flow
+        enquiry.requirements = requirements
+        name = requirements.get("customer_name")
+        return SalesTurn(
+            message=(
+                f"Of course, {name}! I can connect you with our property team. "
+                "Would you prefer a live chat or a callback?"
+                if name
+                else "Of course! I can connect you with our property team. "
+                "Would you prefer a live chat or a callback?"
+            ),
+            actions=COMMUNICATION_ACTIONS,
+        )
+
+    if _is_live_chat(text):
         flow["state"] = LIVE_CHAT_HANDOVER
         flow["communication"] = "LIVE_CHAT"
         requirements["universal_chat"] = flow
@@ -379,17 +432,21 @@ def advance_universal_chat(
         )
 
     if state == COLLECT_NAME:
-        name = _plain_name(text)
+        name = _extract_name(text, True) or _plain_name(text)
         if name:
             requirements["customer_name"] = name
             enquiry.customer_name = name
         else:
             requirements["universal_chat"] = flow
+            requirements["sales_assistant"] = {
+                **dict(requirements.get("sales_assistant") or {}),
+                "status": "active",
+                "step": "name",
+            }
             enquiry.requirements = requirements
-            return SalesTurn(message="May I know your name?")
+            return SalesTurn(message="May I know your name, please?")
 
-    if state in {COLLECT_LOCATION, GREETING}:
-        location = _extract_location(text, True) or _plain_location(text)
+    if state == COLLECT_LOCATION:
         location = _normalize_location(location)
         if location:
             requirements["location"] = location
@@ -399,15 +456,8 @@ def advance_universal_chat(
             enquiry.requirements = requirements
             return SalesTurn(message="Which location are you interested in?")
 
-    intent, customer_type, transaction_type = _intent_from_text(text)
-    if intent:
-        requirements["customer_intent"] = intent
-        requirements["customer_type"] = customer_type
-        requirements["transaction_type"] = transaction_type
-
     if not requirements.get("customer_name") and state not in {PHONE_AVAILABILITY, PHONE_CONTACT, LIVE_CHAT_HANDOVER}:
         flow["state"] = COLLECT_NAME
-        location_text = requirements.get("location")
         requirements["universal_chat"] = flow
         requirements["sales_assistant"] = {
             **dict(requirements.get("sales_assistant") or {}),
@@ -415,12 +465,15 @@ def advance_universal_chat(
             "step": "name",
         }
         enquiry.requirements = requirements
+        return SalesTurn(message="May I know your name, please?")
+
+    if not requirements.get("customer_intent"):
+        flow["state"] = IDENTIFY_INTENT
+        name = requirements.get("customer_name")
+        requirements["universal_chat"] = flow
+        enquiry.requirements = requirements
         return SalesTurn(
-            message=(
-                f"Sure! I'd be happy to help you find a property in {location_text}. May I know your name?"
-                if location_text
-                else "Sure! May I know your name?"
-            )
+            message=f"Nice to meet you, {name}! Are you looking to buy, sell, or rent a property?"
         )
 
     if not requirements.get("location"):
@@ -435,21 +488,9 @@ def advance_universal_chat(
         enquiry.requirements = requirements
         return SalesTurn(
             message=(
-                f"Nice to meet you, {name}! Which location are you interested in?"
+                f"Sure, {name}! Which location or area are you interested in?"
                 if name
-                else "Which location are you interested in?"
-            )
-        )
-
-    if not requirements.get("customer_intent"):
-        flow["state"] = IDENTIFY_INTENT
-        name = requirements.get("customer_name")
-        location_text = requirements.get("location")
-        requirements["universal_chat"] = flow
-        enquiry.requirements = requirements
-        return SalesTurn(
-            message=(
-                f"Nice to meet you, {name}! Are you looking to buy, sell, or rent a property in {location_text}?"
+                else "Which location or area are you interested in?"
             )
         )
 
@@ -567,12 +608,6 @@ def advance_universal_chat(
         return SalesTurn(message="Your callback request is already recorded.")
 
     if intent in {"BUY", "RENT"}:
-        if not requirements.get("property_type"):
-            flow["state"] = COLLECT_PROPERTY_TYPE
-            requirements["universal_chat"] = flow
-            enquiry.requirements = requirements
-            return SalesTurn(message="What type of property are you interested in?")
-
         filters = _search_filters(requirements)
         search_key = repr(sorted((key, value) for key, value in filters.items() if value is not None))
         if flow.get("state") == SHOW_PROPERTIES and flow.get("search_key") == search_key:
@@ -603,14 +638,20 @@ def advance_universal_chat(
                     message="I couldn't find an exact match, but here are other available listings.",
                     properties=alternatives,
                     actions=_property_actions(alternatives),
-                    followup_message="Would you like me to connect you with my colleague for a better understanding?",
-                    followup_actions=YES_NO_ACTIONS,
+                    followup_message=(
+                        "Would you like more details about any of these properties, "
+                        "or would you like to speak with one of our property consultants?"
+                    ),
+                    followup_actions=[{
+                        "label": "Speak to a property consultant",
+                        "value": "Speak to a property consultant",
+                    }],
                 )
             return SalesTurn(
                 message="I couldn't find matching properties in the live CRM inventory. Would you like to change the location or requirements?",
                 actions=[
                     {"label": "Change location", "value": "Change location"},
-                    {"label": "Connect with team", "value": "Live Chat"},
+                        {"label": "Speak to a property consultant", "value": "Speak to a property consultant"},
                 ],
             )
 
@@ -631,8 +672,14 @@ def advance_universal_chat(
             message=f"I found matching properties in {location_text}.",
             properties=properties[:50],
             actions=_property_actions(properties[:50]),
-            followup_message="Would you like me to connect you with my colleague for a better understanding?",
-            followup_actions=YES_NO_ACTIONS,
+            followup_message=(
+                "Would you like more details about any of these properties, "
+                "or would you like to speak with one of our property consultants?"
+            ),
+            followup_actions=[{
+                "label": "Speak to a property consultant",
+                "value": "Speak to a property consultant",
+            }],
         )
 
     return None

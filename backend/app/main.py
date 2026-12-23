@@ -51,7 +51,7 @@ from .crm_integration import (
 from .database import Base, SessionLocal, engine, get_db
 from .models import ChatMessage, Conversation, Enquiry, Property
 from .sales_flow import build_handoff_summary
-from .universal_chat import advance_universal_chat
+from .universal_chat import COLLECT_NAME, advance_universal_chat
 
 # Compatibility name used by the existing web-chat integration tests and callers.
 advance_sales_conversation = advance_universal_chat
@@ -2478,7 +2478,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
     ):
         if payload.greeting_shown:
             requirements = dict(enquiry.requirements or {})
-            requirements["universal_chat"] = {"state": "COLLECT_LOCATION"}
+            requirements["universal_chat"] = {"state": COLLECT_NAME}
             enquiry.requirements = requirements
             db.flush()
             return {
@@ -2496,7 +2496,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
             }
         answer = "Hi! Welcome to HAVEN. How can I help you today?"
         requirements = dict(enquiry.requirements or {})
-        requirements["universal_chat"] = {"state": "COLLECT_LOCATION"}
+        requirements["universal_chat"] = {"state": COLLECT_NAME}
         enquiry.requirements = requirements
         assistant_message = ChatMessage(
             conversation_id=conversation_id,
@@ -2601,8 +2601,8 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                         "conversation_id": conversation_id,
                     }
                     _set_sales_communication_state(flow, "COMMUNICATION_SELECTION")
-                    sales_turn.message = "Live chat isn't available right now. Would you prefer a phone call?"
-                    sales_turn.actions = [{"label": "Phone call", "value": "phone call"}]
+                    sales_turn.message = "Live chat isn't available right now. Would you prefer a callback?"
+                    sales_turn.actions = [{"label": "Request a Callback", "value": "Request a Callback"}]
                     crm_sync_status = None
                 else:
                     flow.update(

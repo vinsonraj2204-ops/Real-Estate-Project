@@ -503,18 +503,38 @@
   display: flex;
   flex-direction: column;
   max-width: none;
-  min-height: calc(100dvh - 151px);
+  height: calc(100dvh - 151px);
+  min-height: 0;
 }
 
 .chat-heading {
   flex: 0 0 auto;
 }
 
+.chat-heading:not(.chat-heading-empty) {
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.chat-heading:not(.chat-heading-empty) h1 {
+  font-size: 20px;
+  letter-spacing: -.035em;
+  margin: 6px 0 4px;
+}
+
+.chat-heading:not(.chat-heading-empty) h1 span {
+  font-size: 17px;
+}
+
+.chat-heading:not(.chat-heading-empty) p {
+  display: none;
+}
+
 .chat-workspace {
   display: flex;
-  flex: 0 0 auto;
+  flex: 1 1 auto;
   flex-direction: column;
-  height: clamp(360px, calc(100dvh - 450px), 650px);
+  height: auto;
   min-height: 0;
   overflow: hidden;
 }
@@ -577,11 +597,84 @@
 
 @media (max-width: 620px) {
   .assistant-page {
-    min-height: calc(100dvh - 125px);
+    height: calc(100dvh - 125px);
+    min-height: 0;
   }
 
   .chat-support-cards {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Keep rendered bot messages compact and let chat scroll independently. */
+.chat-bubble,
+.bubble-text,
+.chat-bubble p,
+.chat-bubble li {
+  white-space: normal;
+}
+
+.chat-bubble p,
+.chat-bubble ul,
+.chat-bubble ol {
+  margin: 0;
+}
+
+.chat-bubble p + p,
+.chat-bubble p + ul,
+.chat-bubble p + ol,
+.chat-bubble ul + p,
+.chat-bubble ol + p {
+  margin-top: 5px;
+}
+
+.chat-bubble ul,
+.chat-bubble ol {
+  padding-left: 18px;
+}
+
+.chat-bubble li + li {
+  margin-top: 1px;
+}
+
+.chat-support-cards .concierge-note {
+  padding: 9px 10px;
+}
+
+.chat-support-cards .concierge-note p {
+  line-height: 1.35;
+  margin-top: 2px;
+}
+
+.chat-bubble-with-properties .chat-property-list {
+  gap: 8px;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  margin-top: 8px;
+}
+
+.chat-property-list .property-card {
+  min-width: 0;
+}
+
+@media (max-width: 620px) {
+  .chat-heading:not(.chat-heading-empty) h1 {
+    font-size: 17px;
+  }
+
+  .chat-heading:not(.chat-heading-empty) h1 span {
+    font-size: 15px;
+  }
+
+  .chat-bubble-with-properties .chat-property-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .chat-support-cards {
+    gap: 8px;
+  }
+
+  .chat-support-cards .telegram-connect-card-compact {
+    padding: 10px;
   }
 }
 

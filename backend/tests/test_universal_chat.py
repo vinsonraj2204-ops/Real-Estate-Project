@@ -33,7 +33,7 @@ def test_porur_location_only_asks_name_before_search(monkeypatch):
     turn = universal_chat.advance_universal_chat(
         db, enquiry(db), "I'm looking for a property in Porur", "Asia/Kolkata",
     )
-    assert "May I know your name?" in turn.message
+    assert turn.message == "May I know your name, please?"
     assert called == []
 
 
@@ -66,9 +66,10 @@ def test_natural_buy_flow_extracts_all_initial_facts(monkeypatch):
     assert "matching properties" in turn.message
     assert turn.properties == [listing]
     assert turn.followup_message == (
-        "Would you like me to connect you with my colleague for a better understanding?"
+        "Would you like more details about any of these properties, "
+        "or would you like to speak with one of our property consultants?"
     )
-    assert turn.followup_actions == universal_chat.YES_NO_ACTIONS
+    assert turn.followup_actions[0]["label"] == "Speak to a property consultant"
 
 
 def test_changed_location_performs_a_new_search(monkeypatch):
@@ -161,3 +162,124 @@ def test_direct_site_visit_does_not_enter_team_communication(monkeypatch):
         "Asia/Kolkata",
     )
     assert "property" in turn.message.lower()
+
+
+def test_dynamic_name_intent_location_order_and_isolated_inventory_filters(monkeypatch):
+    profile_cases = [
+        ("Roshan", "buy", "Porur", "sale"),
+        ("Arun", "rent", "Velachery", "rent"),
+        ("Priya", "buy", "Anna Nagar", "sale"),
+    ]
+    search_requests = []
+
+    def fake_search(_db, requirements):
+        filters = universal_chat._search_filters(requirements)
+        search_requests.append(filters)
+        listing = {
+            "property_id": f"crm-{len(search_requests)}",
+            "property_ref": f"crm:crm-{len(search_requests)}",
+            "name": f"Inventory result {len(search_requests)}",
+            "location": filters["location"],
+            "transaction_type": filters["transaction_type"],
+            "source": "crm",
+            "demo_data": False,
+        }
+        return {"crm_status": "connected", "properties": [listing]}
+
+    monkeypatch.setattr(universal_chat, "_search", fake_search)
+
+    for customer_name, intent, location, transaction_type in profile_cases:
+        db = make_db()
+        eq = enquiry(db)
+        greeting = universal_chat.advance_universal_chat(db, eq, "Hi", "Asia/Kolkata")
+        assert greeting.message == "Hi! Welcome to HAVEN. How can I help you today?"
+
+        name_turn = universal_chat.advance_universal_chat(
+            db, eq, customer_name, "Asia/Kolkata",
+        )
+        assert customer_name in name_turn.message
+        assert "buy, sell, or rent" in name_turn.message
+
+        intent_turn = universal_chat.advance_universal_chat(
+            db, eq, f"I want to {intent}", "Asia/Kolkata",
+        )
+        assert customer_name in intent_turn.message
+        assert "Which location or area" in intent_turn.message
+
+        results = universal_chat.advance_universal_chat(
+            db, eq, location, "Asia/Kolkata",
+        )
+        assert results.properties[0]["location"] == location
+        assert eq.customer_name == customer_name
+        assert search_requests[-1]["location"] == location
+        assert search_requests[-1]["transaction_type"] == transaction_type
+        db.close()
+
+
+def test_location_and_requirement_in_first_message_are_not_requested_again(monkeypatch):
+    db = make_db()
+    eq = enquiry(db)
+    monkeypatch.setattr(
+        universal_chat,
+        "_search",
+        lambda *_args: {"crm_status": "connected", "properties": []},
+    )
+
+    universal_chat.advance_universal_chat(db, eq, "Hi", "Asia/Kolkata")
+    turn = universal_chat.advance_universal_chat(
+        db,
+        eq,
+        "I am looking to rent a 2 BHK apartment in Coimbatore under 30 lakhs",
+        "Asia/Kolkata",
+    )
+    assert turn.message == "May I know your name, please?"
+    assert eq.requirements["location"] == "Coimbatore"
+    assert eq.requirements["customer_intent"] == "RENT"
+    assert eq.requirements["property_type"] == "Apartment"
+    assert eq.requirements["bhk"] == 2
+    assert eq.requirements["budget"] == 3_000_000
+
+
+def test_seller_location_and_intent_are_kept_without_property_search(monkeypatch):
+    db = make_db()
+    eq = enquiry(db)
+    searches = []
+    monkeypatch.setattr(
+        universal_chat,
+        "_search",
+        lambda *_args: searches.append(True) or {},
+    )
+
+    universal_chat.advance_universal_chat(db, eq, "Hi", "Asia/Kolkata")
+    universal_chat.advance_universal_chat(db, eq, "Kumar", "Asia/Kolkata")
+    turn = universal_chat.advance_universal_chat(
+        db, eq, "I want to sell my property", "Asia/Kolkata",
+    )
+    assert turn.message == "Sure, Kumar! Which location or area are you interested in?"
+
+    turn = universal_chat.advance_universal_chat(
+        db, eq, "Tambaram", "Asia/Kolkata",
+    )
+    assert turn.message == "What type of property are you looking to sell?"
+    assert eq.requirements["customer_intent"] == "SELL"
+    assert eq.requirements["location"] == "Tambaram"
+    assert searches == []
+
+
+def test_human_request_offers_distinct_live_chat_and_callback_actions():
+    db = make_db()
+    eq = enquiry(db)
+    eq.customer_name = "Customer"
+    eq.requirements = {"customer_name": "Customer"}
+    db.commit()
+
+    turn = universal_chat.advance_universal_chat(
+        db, eq, "Can I speak to someone?", "Asia/Kolkata",
+    )
+
+    assert "Of course, Customer!" in turn.message
+    assert [action["label"] for action in turn.actions] == [
+        "Start Live Chat",
+        "Request a Callback",
+    ]
+    assert turn.should_handoff is False

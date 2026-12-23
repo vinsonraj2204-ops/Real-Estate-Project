@@ -1146,11 +1146,12 @@ def test_chat_uses_the_approved_first_greeting_once(monkeypatch, db):
 
     assert greeting["message"] == "Hi! Welcome to HAVEN. How can I help you today?"
     assert greeting["response_role"] == "assistant"
-    assert followup["message"] == "Welcome back. What can I help you with?"
+    assert followup["message"] == "May I know your name, please?"
 
 
 def test_chat_routes_property_location_wording_to_persisted_sales_workflow(monkeypatch, db):
     from backend.app import main
+    from backend.app import universal_chat
 
     monkeypatch.setattr(main, "queue_conversation_sync", lambda *_args: 1)
     monkeypatch.setattr(
@@ -1163,6 +1164,15 @@ def test_chat_routes_property_location_wording_to_persisted_sales_workflow(monke
         "generate_response",
         lambda *_args: pytest.fail("A sales workflow turn must not fall through to the model."),
     )
+    searches = []
+    monkeypatch.setattr(
+        universal_chat,
+        "_search",
+        lambda _db, requirements: searches.append(requirements.copy()) or {
+            "crm_status": "connected",
+            "properties": [],
+        },
+    )
 
     greeting = chat(ChatRequest(message="hi"), db)
     result = chat(ChatRequest(
@@ -1172,9 +1182,7 @@ def test_chat_routes_property_location_wording_to_persisted_sales_workflow(monke
     ), db)
 
     assert greeting["message"] == "Hi! Welcome to HAVEN. How can I help you today?"
-    assert result["message"] == (
-        "Sure! I'd be happy to help you find a property in pallavaram. May I know your name?"
-    )
+    assert result["message"] == "May I know your name, please?"
     assert result["properties"] == []
     enquiry = db.scalar(
         select(Enquiry).where(Enquiry.conversation_id == greeting["conversation_id"])
@@ -1188,8 +1196,16 @@ def test_chat_routes_property_location_wording_to_persisted_sales_workflow(monke
         message="Josh",
     ), db)
     assert intent["message"] == (
-        "Nice to meet you, Josh! Are you looking to buy, sell, or rent a property in pallavaram?"
+        "Nice to meet you, Josh! Are you looking to buy, sell, or rent a property?"
     )
+    results = chat(ChatRequest(
+        conversation_id=greeting["conversation_id"],
+        customer_session_token=greeting["customer_session_token"],
+        message="I want to buy",
+    ), db)
+    assert "matching properties" in results["message"]
+    assert searches[0]["location"] == "pallavaram"
+    assert searches[0]["transaction_type"] == "sale"
 
 
 @pytest.mark.parametrize("lookup_succeeds", [True, False])
@@ -1287,9 +1303,9 @@ def test_live_chat_handoff_confirms_only_when_crm_accepts_and_offers_phone_fallb
         assert result["assistant_messages"][0]["actions"] == []
         assert enquiry.lead_status == "New"
     else:
-        assert result["message"] == "Live chat isn't available right now. Would you prefer a phone call?"
+        assert result["message"] == "Live chat isn't available right now. Would you prefer a callback?"
         assert result["assistant_messages"][0]["actions"] == [
-            {"label": "Phone call", "value": "phone call"},
+            {"label": "Request a Callback", "value": "Request a Callback"},
         ]
         assert result.get("retry_available") is None
         assert enquiry.requirements["sales_assistant"]["step"] == "communication_selection"
