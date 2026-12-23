@@ -33,7 +33,7 @@ const API_BASE = configuredApiBase
     : "";
 const BOOKING_ORGANIZATION_ID = import.meta.env.VITE_PUBLIC_ORGANIZATION_ID?.trim() || "";
 const CHATBOT_NAME = "HAVEN";
-const CHAT_WELCOME_MESSAGE = "Hi! Welcome to HAVEN Real Estate. How can I help you today?";
+const CHAT_WELCOME_MESSAGE = "Hi! Welcome to HAVEN. How can I help you today?";
 const TELEGRAM_USERNAME = "@SHINECOREX_CRM_BOT";
 const TELEGRAM_LINK = "https://t.me/SHINECOREX_CRM_BOT";
 const initialMessages = [];

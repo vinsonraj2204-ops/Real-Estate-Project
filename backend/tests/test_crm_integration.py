@@ -1056,7 +1056,9 @@ def test_existing_local_demo_property_is_preserved_and_available_as_demo_details
     db.commit()
 
     assert list_properties(location=None, bhk=None, transaction_type=None, db=db) == []
-    assert database_properties(q="Porur", page=1, page_size=10, db=db)["items"] == []
+    demo_items = database_properties(q="Porur", page=1, page_size=10, db=db)["items"]
+    assert len(demo_items) == 1
+    assert demo_items[0]["id"] == "demo-listing"
     assert property_details("demo-listing", db).is_demo is True
     with pytest.raises(HTTPException) as admin_detail_error:
         database_property_detail("demo-listing", db)
@@ -1142,7 +1144,7 @@ def test_chat_uses_the_approved_first_greeting_once(monkeypatch, db):
         db,
     )
 
-    assert greeting["message"] == "Hi! Welcome to HAVEN Real Estate. How can I help you today?"
+    assert greeting["message"] == "Hi! Welcome to HAVEN. How can I help you today?"
     assert greeting["response_role"] == "assistant"
     assert followup["message"] == "Welcome back. What can I help you with?"
 
@@ -1169,7 +1171,7 @@ def test_chat_routes_property_location_wording_to_persisted_sales_workflow(monke
         message="i am looking property in pallavaram",
     ), db)
 
-    assert greeting["message"] == "Hi! Welcome to HAVEN Real Estate. How can I help you today?"
+    assert greeting["message"] == "Hi! Welcome to HAVEN. How can I help you today?"
     assert result["message"] == (
         "Sure! I'd be happy to help you find a property in pallavaram. May I know your name?"
     )
@@ -1320,7 +1322,7 @@ def test_frontend_greeting_is_saved_once_and_suppresses_duplicate_reply(monkeypa
     assert result["suppress_response"] is True
     assert [message.role for message in conversation_messages] == ["model", "user"]
     assert conversation_messages[0].content == (
-        "Hi! Welcome to HAVEN Real Estate. How can I help you today?"
+        "Hi! Welcome to HAVEN. How can I help you today?"
     )
     assert len(sync_batches[0]) == 2
 

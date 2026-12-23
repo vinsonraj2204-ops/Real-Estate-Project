@@ -50,7 +50,11 @@ from .crm_integration import (
 )
 from .database import Base, SessionLocal, engine, get_db
 from .models import ChatMessage, Conversation, Enquiry, Property
-from .sales_flow import advance_sales_conversation, build_handoff_summary
+from .sales_flow import build_handoff_summary
+from .universal_chat import advance_universal_chat
+
+# Compatibility name used by the existing web-chat integration tests and callers.
+advance_sales_conversation = advance_universal_chat
 from .seed import seed_properties
 
 load_dotenv()
@@ -2388,7 +2392,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
         opening_greeting = ChatMessage(
             conversation_id=conversation_id,
             role="model",
-            content="Hi! Welcome to HAVEN Real Estate. How can I help you today?",
+            content="Hi! Welcome to HAVEN. How can I help you today?",
             external_id=opening_external_id,
             channel=conversation.channel or "live_chat",
             created_at=datetime.now(timezone.utc).replace(tzinfo=None),
@@ -2473,6 +2477,10 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
         re.IGNORECASE,
     ):
         if payload.greeting_shown:
+            requirements = dict(enquiry.requirements or {})
+            requirements["universal_chat"] = {"state": "COLLECT_LOCATION"}
+            enquiry.requirements = requirements
+            db.flush()
             return {
                 "conversation_id": conversation_id,
                 "message": "",
@@ -2486,7 +2494,10 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                 "customer_context": _chat_customer_context(enquiry),
                 **({"customer_session_token": issued_session_token} if issued_session_token else {}),
             }
-        answer = "Hi! Welcome to HAVEN Real Estate. How can I help you today?"
+        answer = "Hi! Welcome to HAVEN. How can I help you today?"
+        requirements = dict(enquiry.requirements or {})
+        requirements["universal_chat"] = {"state": "COLLECT_LOCATION"}
+        enquiry.requirements = requirements
         assistant_message = ChatMessage(
             conversation_id=conversation_id,
             role="model",
