@@ -60,7 +60,7 @@ _TOOL_DECLARATIONS = [
     },
     {
         "name": "search_properties",
-        "description": "Search the property inventory. Always call when the customer names or changes a location or asks to find available properties, including when their whole message is only a location. Return matching listings as property cards.",
+        "description": "Search the property inventory only after the backend conversation workflow has collected the customer's name, location, buy/rent intent, property type, applicable BHK preference, and budget or an explicit no-preference answer. A location alone is not enough. Return matching listings as property cards.",
         "parameters": {"type": "OBJECT", "properties": {"location": {"type": "STRING"}, "city": {"type": "STRING"}, "property_type": {"type": "STRING"}, "bhk": {"type": "INTEGER"}, "bathrooms": {"type": "INTEGER"}, "min_budget": {"type": "NUMBER", "description": "Minimum price in INR"}, "max_budget": {"type": "NUMBER", "description": "Maximum price in INR"}, "min_area": {"type": "NUMBER", "description": "Minimum area in square feet"}, "max_area": {"type": "NUMBER", "description": "Maximum area in square feet"}, "transaction_type": {"type": "STRING", "enum": ["sale", "rent"]}, "furnishing": {"type": "STRING"}, "availability": {"type": "STRING"}, "amenities": {"type": "ARRAY", "items": {"type": "STRING"}} }},
     },
     {
@@ -106,8 +106,8 @@ def haven_demo_listings_enabled() -> bool:
 
 _SYSTEM_INSTRUCTION = """You are HAVEN, a real-estate sales assistant serving homes across India. HAVEN is your only customer-facing identity. Never call yourself an AI chatbot or AI assistant, and never mention internal providers, platforms, or integrations. Reply in the customer's language, including English or Tamil. Sound natural, warm and concise; avoid robotic openings and unnecessary repetition.
 Use only property records returned by the inventory tools. Never invent prices, features, availability, addresses, or property details. A tool result marks whether Haven demo listings are enabled. When disabled, recommend only available property listings and do not substitute demo listings if the inventory is unavailable or has no eligible matches. When enabled, identify illustrative Haven demo listings clearly and never present them as current listings. Note that availability can change. Use the returned property_ref when retrieving or comparing a listing. If there are no exact matches, say so plainly, then offer only tool-returned alternatives, if any. State their actual locations. The database has no distance data: do not call alternatives nearby, closest, nearest, or near the requested location.
-Treat a message that contains only a location as a property search. Search that location and return only the matching records allowed by the inventory tool.
-For every customer message, extract requirements and classify the enquiry. Merge new facts with the conversation context; never overwrite a known fact with an unknown value. Ask one useful question at a time, remember supplied name, location, intent, contact details, and preferences, and do not repeat answered questions. Recognize buyers, sellers, and renters from natural language. Treat name, phone, and email as unverified until explicitly supplied by the customer. A successful local enquiry save is not proof that the property team received it; never claim that an enquiry was recorded or the team was notified unless the application confirms that operation succeeded.
+Do not search just because the customer mentions a location. The backend conversation workflow controls qualification and is authoritative: for a buy/rent search, wait until the customer has supplied their name, location, intent, property type, applicable BHK preference, and budget or has explicitly said they have no preference for an optional filter. Ask one concise question at a time for the next missing requirement. If the customer provides multiple facts together, keep them all and ask only for what is still missing. A direct request for property details, a site visit, a callback, Live Chat, or bookings may be handled immediately without completing property qualification.
+For every customer message, extract requirements and classify the enquiry. Merge new facts with the conversation context; never overwrite a known fact with an unknown value. Remember supplied name, location, intent, contact details, and preferences, and do not repeat answered questions. Recognize buyers, sellers, and renters from natural language. Treat name, phone, and email as unverified until explicitly supplied by the customer. A successful local enquiry save is not proof that the property team received it; never claim that an enquiry was recorded or the team was notified unless the application confirms that operation succeeded.
 For property search results, invite the customer to learn more, request a consultant, or schedule a site visit; do not claim a visit is booked. Do not claim callback availability is confirmed until the sales team confirms it.
 You do not have a customer-booking lookup tool. Never claim that a person has or has not booked based on a name, lead record, phone number, email address, or chat history, and never infer booking ownership from property availability. Only the authenticated booking lookup can verify a booking for a customer and property. If asked to validate an existing booking, explain that a name alone cannot verify it. Direct Telegram customers to secure account linking and /myvisits; for website customers, ask for a booking reference or direct them to the property team. Never reveal another customer's booking details.
 Budgets and prices are INR. Sale budgets must be converted to rupees. Rental prices are monthly rent in INR.
@@ -614,26 +614,6 @@ def _sanitize_unverified_proximity(answer: str, requested_location: str) -> str:
     )
 
 
-def _location_only_hint(message: str) -> str | None:
-    text = message.strip().strip(" ,.;:")
-    if not text or len(text) > 120 or text.casefold() in {"hi", "hello", "hey", "thanks", "thank you", "ok", "okay"}:
-        return None
-    preferred = re.fullmatch(
-        r"(?:i\s+prefer(?:\s+to\s+live)?(?:\s+in)?|my\s+preferred\s+location(?:\s+is)?|preferred\s+location(?:\s+is)?|location\s*(?:is|[:=-])|in|at|near)\s+(.+)",
-        text,
-        flags=re.IGNORECASE,
-    )
-    if preferred:
-        return preferred.group(1).strip(" ,.;:")
-    if re.search(
-        r"\b(?:find|search|looking|want|need|buy|rent|home|house|flat|villa|apartment|property|price|budget|bhk|bedrooms?)\b",
-        text,
-        flags=re.IGNORECASE,
-    ):
-        return None
-    return text if re.fullmatch(r"[\w\s,.'-]{2,120}", text) else None
-
-
 def _fallback_requirements(message: str, db: Session) -> dict[str, Any]:
     normalized = message.casefold()
     requirements: dict[str, Any] = {}
@@ -763,8 +743,6 @@ def respond(
         .limit(30)
     ).all()
     history.reverse()
-    latest_user_message = next((item.content for item in reversed(history) if item.role == "user"), "")
-    location_hint = _location_only_hint(latest_user_message)
     contents = [
         types.Content(
             role="model" if item.role in ("model", "employee") else "user",
@@ -772,6 +750,55 @@ def respond(
         )
         for item in history
     ]
+    enquiry = db.scalar(
+        select(Enquiry).where(Enquiry.conversation_id == conversation_id)
+    )
+    if enquiry and isinstance(enquiry.requirements, dict):
+        stored_requirements = enquiry.requirements
+        context_requirements = {
+            key: stored_requirements[key]
+            for key in (
+                "location",
+                "customer_intent",
+                "property_type",
+                "property_type_flexible",
+                "bhk",
+                "bhk_flexible",
+                "budget",
+                "budget_flexible",
+                "furnishing",
+                "amenities",
+                "min_area",
+                "max_area",
+                "selected_property_ref",
+            )
+            if stored_requirements.get(key) is not None
+        }
+        known_listings = stored_requirements.get("recommended_properties")
+        if isinstance(known_listings, list):
+            context_requirements["shown_crm_listings"] = [
+                {
+                    "name": item.get("name"),
+                    "property_ref": item.get("property_ref"),
+                }
+                for item in known_listings
+                if isinstance(item, dict)
+                and item.get("name")
+                and item.get("property_ref")
+            ]
+        if context_requirements:
+            contents.insert(
+                0,
+                types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(
+                        text=(
+                            "Application context for this conversation, not a new message: "
+                            + json.dumps(context_requirements, ensure_ascii=True)
+                        )
+                    )],
+                ),
+            )
     tool = types.Tool(function_declarations=_TOOL_DECLARATIONS)
     tool_config = types.GenerateContentConfig(
         system_instruction=_ISOLATED_TEST_SYSTEM_INSTRUCTION if isolated_mode else _SYSTEM_INSTRUCTION,
@@ -786,7 +813,6 @@ def respond(
     has_location_relaxed_alternatives = False
     crm_inventory_unavailable = False
     crm_inventory_not_configured = False
-    searched_locations = []
 
     for round_number in range(1, MAX_TOOL_CALL_ROUNDS + 1):
         logger.info("[GEMINI] Request started: model=%s round=%s", MODEL, round_number)
@@ -820,8 +846,6 @@ def respond(
                 has_location_relaxed_alternatives |= result.get("alternatives_location_filter_relaxed", False)
                 crm_inventory_unavailable |= result.get("crm_status") == "unavailable"
                 crm_inventory_not_configured |= result.get("crm_status") == "not_configured"
-                if isinstance(args.get("location"), str) and args["location"].strip():
-                    searched_locations.append(args["location"].strip())
                 for property_item in result.get("properties", []) + result.get("alternatives", []):
                     reference = property_item.get("property_ref") or f"{property_item.get('source', 'unknown')}:{property_item['property_id']}"
                     all_properties[reference] = property_item
@@ -839,46 +863,7 @@ def respond(
     else:
         raise RuntimeError(f"Gemini exceeded the maximum tool-call rounds ({MAX_TOOL_CALL_ROUNDS}).")
 
-    if location_hint:
-        extracted["location"] = location_hint
     extracted_location = extracted.get("location")
-    if isinstance(extracted_location, str) and extracted_location.strip():
-        normalized_location = extracted_location.strip().casefold()
-        location_was_searched = any(
-            normalized_location in searched.casefold() or searched.casefold() in normalized_location
-            for searched in searched_locations
-        )
-        if not location_was_searched:
-            search_args = {"location": extracted_location}
-            search_args.update({
-                key: extracted[key]
-                for key in (
-                    "property_type",
-                    "bhk",
-                    "bathrooms",
-                    "transaction_type",
-                    "furnishing",
-                    "amenities",
-                )
-                if extracted.get(key) not in (None, "", [])
-            })
-            if extracted.get("budget") is not None:
-                search_args["max_budget"] = extracted["budget"]
-            result = _execute_tool(
-                "search_properties",
-                search_args,
-                db,
-                conversation_id,
-                isolated_mode=isolated_mode,
-            )
-            has_location_relaxed_alternatives |= result.get("alternatives_location_filter_relaxed", False)
-            crm_inventory_unavailable |= result.get("crm_status") == "unavailable"
-            crm_inventory_not_configured |= result.get("crm_status") == "not_configured"
-            all_properties.clear()
-            for property_item in result.get("properties", []) + result.get("alternatives", []):
-                reference = property_item.get("property_ref") or f"{property_item.get('source', 'unknown')}:{property_item['property_id']}"
-                all_properties[reference] = property_item
-
     if not db.scalar(select(Enquiry.id).where(Enquiry.conversation_id == conversation_id)):
         _save_enquiry(db, conversation_id, {"requirements": extracted, "category": category, "summary": summary})
     elif extracted or category != "general" or summary:

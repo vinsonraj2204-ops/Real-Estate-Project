@@ -1170,7 +1170,9 @@ def test_chat_routes_property_location_wording_to_persisted_sales_workflow(monke
     ), db)
 
     assert greeting["message"] == "Hi! Welcome to HAVEN Real Estate. How can I help you today?"
-    assert result["message"] == "Sure sir, may I know your name?"
+    assert result["message"] == (
+        "Sure! I'd be happy to help you find a property in pallavaram. May I know your name?"
+    )
     assert result["properties"] == []
     enquiry = db.scalar(
         select(Enquiry).where(Enquiry.conversation_id == greeting["conversation_id"])
@@ -1183,7 +1185,60 @@ def test_chat_routes_property_location_wording_to_persisted_sales_workflow(monke
         customer_session_token=greeting["customer_session_token"],
         message="Josh",
     ), db)
-    assert intent["message"] == "Are you looking to buy, sell or rent in pallavaram, Josh?"
+    assert intent["message"] == (
+        "Nice to meet you, Josh! Are you looking to buy, sell, or rent a property in pallavaram?"
+    )
+
+
+@pytest.mark.parametrize("lookup_succeeds", [True, False])
+def test_chat_my_bookings_uses_authenticated_conversation_scope(
+    monkeypatch, db, lookup_succeeds,
+):
+    from backend.app import main
+
+    conversation = db.get(Conversation, "integration-conversation")
+    lookups = []
+
+    def lookup(conversation_id):
+        lookups.append(conversation_id)
+        if not lookup_succeeds:
+            raise crm_integration.CRMRequestError("CRM unavailable.", status=503)
+        return [{
+            "id": "visit-123",
+            "reference": "HVN-123",
+            "property_name": "Porur Heights",
+            "starts_at": "2026-12-24T10:30:00+00:00",
+            "timezone": "Asia/Kolkata",
+            "status": "Pending confirmation",
+        }]
+
+    monkeypatch.setattr(main, "queue_conversation_sync", lambda *_args: 1)
+    monkeypatch.setattr(
+        main,
+        "get_crm_conversation_state",
+        lambda *_args: {"mode": "ai", "version": 1, "waiting_for_employee": False},
+    )
+    monkeypatch.setattr(main, "list_crm_site_visits", lookup)
+    monkeypatch.setattr(
+        main,
+        "generate_response",
+        lambda *_args: pytest.fail("Booking lookup must use the existing CRM API directly."),
+    )
+
+    result = chat(ChatRequest(
+        conversation_id=conversation.id,
+        message_id=f"my-bookings-{lookup_succeeds}",
+        message="Can I see my bookings?",
+        customer_session_token="C" * 43,
+    ), db)
+
+    assert lookups == [conversation.id]
+    if lookup_succeeds:
+        assert "HVN-123" in result["message"]
+        assert "Porur Heights" in result["message"]
+        assert "Pending confirmation" in result["message"]
+    else:
+        assert "couldn't load site visits" in result["message"]
 
 
 @pytest.mark.parametrize("handoff_available", [True, False])

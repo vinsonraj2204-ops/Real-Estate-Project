@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -54,19 +55,31 @@ def test_missing_for_in_property_request_enters_name_then_intent_workflow(db, mo
         db, enquiry, "i am looking property in pallavaram", "Asia/Kolkata",
     )
 
-    assert turn.message == "Sure sir, may I know your name?"
+    assert turn.message == (
+        "Sure! I'd be happy to help you find a property in pallavaram. May I know your name?"
+    )
     assert turn.properties == []
     assert enquiry.requirements["location"] == "pallavaram"
     assert enquiry.requirements["sales_assistant"]["step"] == "name"
     assert search_calls == []
 
     turn = advance_sales_conversation(db, enquiry, "Josh", "Asia/Kolkata")
-    assert turn.message == "Are you looking to buy, sell or rent in pallavaram, Josh?"
+    assert turn.message == (
+        "Nice to meet you, Josh! Are you looking to buy, sell, or rent a property in pallavaram?"
+    )
 
     turn = advance_sales_conversation(
         db, enquiry, "I am looking to buy", "Asia/Kolkata",
     )
-    assert turn.message == "Here are the properties available in pallavaram."
+    assert turn.message == "Great! What type of property are you interested in?"
+    assert search_calls == []
+
+    turn = advance_sales_conversation(db, enquiry, "Apartment", "Asia/Kolkata")
+    assert turn.message == "Do you have a preferred BHK configuration?"
+    turn = advance_sales_conversation(db, enquiry, "2 BHK", "Asia/Kolkata")
+    assert turn.message == "Certainly! What's your approximate budget?"
+    turn = advance_sales_conversation(db, enquiry, "Around 60 lakhs", "Asia/Kolkata")
+    assert turn.message == "Perfect! Let me find matching properties in pallavaram."
     assert turn.properties == [property_item]
     assert turn.followup_message == (
         "Would you like to connect with our property team through Live Chat or Phone Call?"
@@ -91,14 +104,174 @@ def test_missing_location_is_asked_after_name_before_intent(db, monkeypatch):
     )
 
     turn = advance_sales_conversation(db, enquiry, "I want a property", "Asia/Kolkata")
-    assert turn.message == "Sure sir, may I know your name?"
+    assert turn.message == (
+        "Sure! I'd be happy to help you find a property. May I know your name?"
+    )
 
     turn = advance_sales_conversation(db, enquiry, "Josh", "Asia/Kolkata")
-    assert turn.message == "Which area or city are you interested in?"
+    assert turn.message == "Nice to meet you, Josh! Which area or city are you interested in?"
 
     turn = advance_sales_conversation(db, enquiry, "Porur", "Asia/Kolkata")
-    assert turn.message == "Are you looking to buy, sell or rent in Porur, Josh?"
+    assert turn.message == (
+        "Nice to meet you, Josh! Are you looking to buy, sell, or rent a property in Porur?"
+    )
     assert enquiry.requirements["sales_assistant"]["step"] == "intent"
+
+
+def test_name_and_all_search_requirements_in_one_message_search_without_reasking(db, monkeypatch):
+    enquiry = enquiry_for(db)
+    property_item = {
+        "property_id": "crm-porur-2bhk",
+        "property_ref": "crm:crm-porur-2bhk",
+        "source": "crm",
+        "demo_data": False,
+        "name": "Porur Heights",
+        "location": "Porur",
+        "property_type": "Apartment",
+        "bhk": 2,
+        "price": 6_000_000,
+        "availability": "Available",
+    }
+    search_calls = []
+    monkeypatch.setattr(
+        sales_flow,
+        "search_inventory",
+        lambda _db, filters, **kwargs: search_calls.append((filters, kwargs)) or {
+            "crm_status": "connected",
+            "properties": [property_item],
+        },
+    )
+
+    turn = advance_sales_conversation(
+        db,
+        enquiry,
+        "My name is Josh. I'm looking to buy a 2 BHK apartment in Porur for around 60 lakhs.",
+        "Asia/Kolkata",
+    )
+
+    assert turn.message == "Perfect! Let me find matching properties in Porur."
+    assert turn.properties == [property_item]
+    assert enquiry.customer_name == "Josh"
+    assert enquiry.requirements["customer_intent"] == "BUY"
+    assert enquiry.requirements["location"] == "Porur"
+    assert enquiry.requirements["property_type"] == "Apartment"
+    assert enquiry.requirements["bhk"] == 2
+    assert enquiry.requirements["budget"] == 6_000_000
+    assert search_calls == [(
+        {
+            "location": "Porur",
+            "transaction_type": "sale",
+            "property_type": "Apartment",
+            "bhk": 2,
+            "max_budget": 6_000_000,
+            "min_area": None,
+            "max_area": None,
+            "furnishing": None,
+            "amenities": None,
+        },
+        {"include_crm": True, "include_demo": False},
+    )]
+
+
+def test_budget_change_after_recommendations_runs_a_new_crm_search(db, monkeypatch):
+    enquiry = enquiry_for(db)
+    search_calls = []
+    property_item = {
+        "property_id": "crm-porur-home",
+        "property_ref": "crm:crm-porur-home",
+        "source": "crm",
+        "demo_data": False,
+        "name": "Porur Home",
+        "location": "Porur",
+        "property_type": "Apartment",
+        "bhk": 2,
+        "availability": "Available",
+    }
+    monkeypatch.setattr(
+        sales_flow,
+        "search_inventory",
+        lambda _db, filters, **_kwargs: search_calls.append(dict(filters)) or {
+            "crm_status": "connected",
+            "properties": [property_item],
+        },
+    )
+
+    advance_sales_conversation(
+        db,
+        enquiry,
+        "I'm Josh, buying a 2 BHK apartment in Porur under 60 lakhs.",
+        "Asia/Kolkata",
+    )
+    updated = advance_sales_conversation(
+        db, enquiry, "Actually, make my budget 50 lakhs.", "Asia/Kolkata"
+    )
+
+    assert len(search_calls) == 2
+    assert search_calls[0]["max_budget"] == 6_000_000
+    assert search_calls[1]["max_budget"] == 5_000_000
+    assert updated.message == "Here are updated properties matching your preferences in Porur."
+    assert updated.properties == [property_item]
+
+
+def test_direct_callback_and_live_chat_skip_property_qualification(db):
+    enquiry = enquiry_for(db)
+
+    callback = advance_sales_conversation(
+        db, enquiry, "Could someone call me?", "Asia/Kolkata"
+    )
+    assert callback.message == "Certainly! May I know your availability for the call?"
+    assert enquiry.requirements["sales_assistant"]["step"] == "callback_time"
+    assert "property_type" not in enquiry.requirements
+
+    enquiry2 = Enquiry(conversation_id="direct-live-chat")
+    db.add(enquiry2)
+    db.commit()
+    live_chat = advance_sales_conversation(
+        db, enquiry2, "Please connect me with someone on Live Chat.", "Asia/Kolkata"
+    )
+    assert "valid mobile number or email address" in live_chat.message
+    assert enquiry2.requirements["sales_assistant"]["step"] == "live_chat_contact"
+    assert "callback_requested" not in enquiry2.requirements
+
+
+def test_property_details_request_does_not_repeat_communication_prompt(db):
+    enquiry = enquiry_for(db)
+    last_search_key = json.dumps({
+        "location": "Porur",
+        "transaction_type": "sale",
+        "property_type": "Apartment",
+        "bhk": 2,
+        "max_budget": 6_000_000,
+        "min_area": None,
+        "max_area": None,
+        "furnishing": None,
+        "amenities": None,
+    }, sort_keys=True, separators=(",", ":"))
+    enquiry.requirements = {
+        "customer_name": "Josh",
+        "location": "Porur",
+        "customer_intent": "BUY",
+        "property_type": "Apartment",
+        "bhk": 2,
+        "budget": 6_000_000,
+        "recommended_properties": [{
+            "property_id": "crm-porur-home",
+            "property_ref": "crm:crm-porur-home",
+            "name": "Porur Home",
+        }],
+        "sales_assistant": {
+            "status": "active",
+            "step": "communication_selection",
+            "last_search_key": last_search_key,
+        },
+    }
+
+    turn = advance_sales_conversation(
+        db, enquiry, "Can you tell me more about Porur Home?", "Asia/Kolkata"
+    )
+
+    assert turn is None
+    assert enquiry.requirements["selected_property_ref"] == "crm:crm-porur-home"
 
 
 def test_live_chat_choice_creates_handoff_request_and_keeps_enquiry_context(db):
@@ -264,13 +437,17 @@ def test_buyer_flow_collects_name_intent_and_searches_only_real_crm_listings(db,
         db, enquiry, "I'm looking for a 3 BHK apartment in Porur under ₹1 crore.",
         "Asia/Kolkata", now=now,
     )
-    assert turn.message == "Sure sir, may I know your name?"
+    assert turn.message == (
+        "Sure! I'd be happy to help you find a property in Porur. May I know your name?"
+    )
     assert enquiry.requirements["location"] == "Porur"
     assert enquiry.requirements["bhk"] == 3
     assert enquiry.requirements["budget"] == 10_000_000
 
     turn = advance_sales_conversation(db, enquiry, "Josh", "Asia/Kolkata", now=now)
-    assert turn.message == "Are you looking to buy, sell or rent in Porur, Josh?"
+    assert turn.message == (
+        "Nice to meet you, Josh! Are you looking to buy, sell, or rent a property in Porur?"
+    )
     assert enquiry.customer_name == "Josh"
 
     search_calls = []
@@ -333,7 +510,7 @@ def test_buyer_flow_collects_name_intent_and_searches_only_real_crm_listings(db,
     turn = advance_sales_conversation(db, enquiry, "Looking to buy in Porur.", "Asia/Kolkata", now=now)
 
     assert turn.properties == [crm_property]
-    assert "Here are the properties available in Porur." in turn.message
+    assert "Perfect! Let me find matching properties in Porur." in turn.message
     assert turn.followup_message == (
         "Would you like to connect with our property team through Live Chat or Phone Call?"
     )
@@ -347,6 +524,10 @@ def test_buyer_flow_collects_name_intent_and_searches_only_real_crm_listings(db,
         "property_type": "Apartment",
         "bhk": 3,
         "max_budget": 10_000_000,
+        "min_area": None,
+        "max_area": None,
+        "furnishing": None,
+        "amenities": None,
     }, True, False)]
     assert enquiry.requirements["recommended_property_ids"] == ["crm-porur-1"]
 
@@ -404,17 +585,29 @@ def test_tl_buyer_flow_includes_all_deduplicated_crm_results(db, monkeypatch):
     turn = advance_sales_conversation(
         db, enquiry, "I'm looking for a property at Porur.", "Asia/Kolkata", now=now
     )
-    assert turn.message == "Sure sir, may I know your name?"
+    assert (
+        turn.message
+        == "Sure! I'd be happy to help you find a property in Porur. May I know your name?"
+    )
     turn = advance_sales_conversation(db, enquiry, "Josh", "Asia/Kolkata", now=now)
-    assert turn.message == "Are you looking to buy, sell or rent in Porur, Josh?"
+    assert turn.message == (
+        "Nice to meet you, Josh! Are you looking to buy, sell, or rent a property in Porur?"
+    )
     turn = advance_sales_conversation(
         db, enquiry, "I'm looking to buy in Porur.", "Asia/Kolkata", now=now
+    )
+    assert turn.message == "Great! What type of property are you interested in?"
+    turn = advance_sales_conversation(db, enquiry, "Apartment", "Asia/Kolkata", now=now)
+    assert turn.message == "Do you have a preferred BHK configuration?"
+    turn = advance_sales_conversation(db, enquiry, "2 BHK", "Asia/Kolkata", now=now)
+    assert turn.message == "Certainly! What's your approximate budget?"
+    turn = advance_sales_conversation(
+        db, enquiry, "Around 60 lakhs", "Asia/Kolkata", now=now
     )
     assert len(turn.properties) == 5
     assert all(item.get("demo_data") is not True for item in turn.properties)
     assert len({item["name"] for item in turn.properties}) == 5
-    assert "Here are the properties available in Porur." in turn.message
-    assert turn.message == "Here are the properties available in Porur."
+    assert turn.message == "Perfect! Let me find matching properties in Porur."
     assert turn.followup_message == (
         "Would you like to connect with our property team through Live Chat or Phone Call?"
     )
@@ -568,6 +761,10 @@ def test_direct_site_visit_search_skips_callback_and_offers_matching_properties(
         "property_type": None,
         "bhk": None,
         "max_budget": None,
+        "min_area": None,
+        "max_area": None,
+        "furnishing": None,
+        "amenities": None,
     }, True, False)]
 
     turn = advance_sales_conversation(
@@ -731,7 +928,9 @@ def test_seller_flow_collects_property_type_location_and_expected_price(db):
     turn = advance_sales_conversation(
         db, enquiry, "I want to sell my apartment in Chennai.", "Asia/Kolkata",
     )
-    assert turn.message == "Sure sir, may I know your name?"
+    assert turn.message == (
+        "Sure! I'd be happy to help you find a property in Chennai. May I know your name?"
+    )
     turn = advance_sales_conversation(db, enquiry, "Josh", "Asia/Kolkata")
     assert turn.message == "What is your expected selling price?"
     turn = advance_sales_conversation(db, enquiry, "₹80 lakhs", "Asia/Kolkata")
@@ -846,9 +1045,9 @@ def test_sell_request_offers_consultant_without_searching_inventory(db, monkeypa
 @pytest.mark.parametrize(
     ("crm_status", "expected_text"),
     [
-        ("connected", "couldn't find a matching available property"),
-        ("unavailable", "can't access current property listings"),
-        ("not_configured", "can't access current property listings"),
+        ("connected", "only illustrative demo listings"),
+        ("unavailable", "can't access live property listings"),
+        ("not_configured", "can't access live property listings"),
     ],
 )
 def test_missing_or_unavailable_live_inventory_never_shows_demo_results(
@@ -860,6 +1059,7 @@ def test_missing_or_unavailable_live_inventory_never_shows_demo_results(
         "search_inventory",
         lambda *_args, **_kwargs: {
             "crm_status": crm_status,
+            "demo_total": 1,
             "properties": [
                 {
                     "property_id": "demo-1",
@@ -872,7 +1072,8 @@ def test_missing_or_unavailable_live_inventory_never_shows_demo_results(
     )
 
     turn = advance_sales_conversation(
-        db, enquiry, "I want to buy a home in Porur. My name is Josh.",
+        db, enquiry,
+        "I want to buy a 2 BHK apartment in Porur for 60 lakhs. My name is Josh.",
         "Asia/Kolkata",
     )
 
@@ -901,7 +1102,7 @@ def test_customer_can_start_a_second_enquiry_without_repeating_their_name(db, mo
     )
 
     turn = advance_sales_conversation(
-        db, enquiry, "I'd like to rent a 2 BHK in Anna Nagar.",
+        db, enquiry, "I'd like to rent a 2 BHK apartment in Anna Nagar.",
         "Asia/Kolkata",
     )
 
@@ -911,6 +1112,9 @@ def test_customer_can_start_a_second_enquiry_without_repeating_their_name(db, mo
     assert "callback_requested" not in enquiry.requirements
     assert "preferred_callback_at" not in enquiry.requirements
     assert "interested_property_ids" not in enquiry.requirements
+    assert turn.message == "Certainly! What's your approximate budget?"
+
+    turn = advance_sales_conversation(db, enquiry, "No budget preference", "Asia/Kolkata")
     assert turn.followup_message == (
         "Would you like to connect with our property team through Live Chat or Phone Call?"
     )

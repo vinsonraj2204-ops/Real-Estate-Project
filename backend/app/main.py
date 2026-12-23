@@ -290,6 +290,34 @@ def _chat_customer_context(enquiry: Enquiry) -> dict[str, str | None]:
     }
 
 
+def _is_my_bookings_request(text: str) -> bool:
+    return bool(re.search(
+        r"\bmy\s+(?:bookings?|site visits?)\b|"
+        r"\b(?:show|view|list|check|get)\s+(?:me\s+)?(?:my\s+)?(?:bookings?|site visits?)\b",
+        text,
+        re.IGNORECASE,
+    ))
+
+
+def _format_chat_bookings(visits: list[dict[str, Any]]) -> str:
+    if not visits:
+        return "I couldn't find any site visits linked to this chat."
+    lines = ["Your site visits linked to this chat:"]
+    for visit in visits[:10]:
+        date_label, time_label = _telegram_visit_display_parts(
+            visit.get("starts_at"),
+            visit.get("timezone"),
+        )
+        lines.extend([
+            "",
+            f"Booking: {visit.get('reference') or visit.get('id') or 'Reference not provided'}",
+            f"Property: {visit.get('property_name') or 'Property not listed'}",
+            f"Date and time: {date_label}, {time_label}",
+            f"Status: {visit.get('status') or 'Status not provided'}",
+        ])
+    return "\n".join(lines)
+
+
 def _set_sales_communication_state(flow: dict[str, Any], state: str) -> None:
     history = flow.get("communication_state_history")
     if not isinstance(history, list):
@@ -2482,6 +2510,37 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
             "control": "ai",
             "response_role": "assistant",
             "customer_context": _chat_customer_context(enquiry),
+            **({"customer_session_token": issued_session_token} if issued_session_token else {}),
+        }
+    if _is_my_bookings_request(payload.message):
+        try:
+            answer = _format_chat_bookings(list_crm_site_visits(conversation_id))
+        except CRMRequestError:
+            logger.warning("Website customer booking lookup failed for conversation %s.", conversation_id)
+            answer = "I couldn't load site visits for this chat right now. Please try again later."
+        assistant_message = ChatMessage(
+            conversation_id=conversation_id,
+            role="model",
+            content=answer,
+            external_id=_web_chat_external_id(payload.message_id, "assistant"),
+            channel=conversation.channel or "live_chat",
+            created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        )
+        db.add(assistant_message)
+        conversation.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.flush()
+        queue_conversation_sync(db, conversation, conversation.enquiry, [assistant_message])
+        db.commit()
+        return {
+            "conversation_id": conversation_id,
+            "message": answer,
+            "properties": [],
+            "messages": _serialize_chat_turn(opening_messages, user_message, [assistant_message]),
+            "assistant_messages": [_serialize_chat_message(assistant_message)],
+            "demo_data": False,
+            "control": "ai",
+            "customer_context": _chat_customer_context(conversation.enquiry)
+            if conversation.enquiry else {},
             **({"customer_session_token": issued_session_token} if issued_session_token else {}),
         }
     if conversation.crm_linked:

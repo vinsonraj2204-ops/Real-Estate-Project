@@ -11,7 +11,7 @@ Haven is a full-stack real estate assistant. A stateful sales flow handles buyer
 - Nine agent tools: requirement extraction, classification, listing search/details/comparison/availability, EMI estimate, enquiry save, and conversation history.
 - Unified search across Haven's labeled demo listings and active CRM inventory, with source labels and explicit CRM outage/missing-configuration reporting.
 - Chat welcome prompts, session-scoped chat history, and property visit requests for verified CRM listings.
-- Stateful buyer/seller conversations collect requirements, recommend live CRM inventory, and offer separate Live Chat and Phone Call paths. Callback details are synchronized only after validation and CRM confirmation.
+- Stateful buyer/renter conversations qualify name, location, intent, property type, applicable BHK, and budget before recommending live CRM inventory; seller enquiries collect property type and expected price. Direct site-visit, callback, Live Chat, property-detail, and booking-lookup requests do not wait for optional search qualification.
 - A separate property-search workspace using real unified inventory data: filters, sorting, grid/list display, comparison, browser-persisted saved/recent/search history, activity-based recommendations, and a mortgage EMI estimate.
 - React + Vite + Tailwind CSS + Lucide interface with chat, property cards, overview, enquiry/lead management and conversation transcript views.
 - Safe Markdown rendering for assistant messages and an admin-only, searchable database browser with SQLite-backed statistics, filters and pagination.

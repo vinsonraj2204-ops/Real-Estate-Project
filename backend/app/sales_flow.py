@@ -1,3 +1,4 @@
+import json
 import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
@@ -97,7 +98,7 @@ def _extract_location(text: str, awaiting_location: bool) -> str | None:
         r"\b(?:in|near|around|at)\s+"
         r"([A-Za-z][A-Za-z0-9 .'-]{1,70}?)"
         r"(?=,|[.!?;]|$|\b(?:under|below|within|over|budget|price|with|having|"
-        r"and i|and my|with a|for a|for my)\b)",
+        r"and i|and my|with a|for a|for my|for|around|approximately|approx)\b)",
         text,
         re.IGNORECASE,
     )
@@ -132,10 +133,14 @@ def _answers_current_sales_step(text: str, step: str) -> bool:
         )
     if step == "intent":
         return _intent_from_text(text)[0] is not None
-    if step == "seller_property_type":
-        return bool(_extract_property_preferences(text).get("property_type"))
-    if step == "seller_expected_price":
-        return "budget" in _extract_property_preferences(text)
+    if step in {"seller_property_type", "property_type"}:
+        return bool(_extract_property_preferences(text, current_step=step).get("property_type"))
+    if step == "bhk":
+        preferences = _extract_property_preferences(text, current_step=step)
+        return "bhk" in preferences or preferences.get("bhk_flexible") is True
+    if step in {"budget", "seller_expected_price"}:
+        preferences = _extract_property_preferences(text, current_step=step)
+        return "budget" in preferences or preferences.get("budget_flexible") is True
     if step == "callback_time":
         return bool(
             _parse_date(text, datetime.now(ZoneInfo(_CALLBACK_TIMEZONE)))[0]
@@ -157,12 +162,28 @@ def _answers_current_sales_step(text: str, step: str) -> bool:
     return False
 
 
-def _extract_property_preferences(text: str) -> dict[str, Any]:
+def _extract_property_preferences(
+    text: str,
+    *,
+    current_step: str | None = None,
+) -> dict[str, Any]:
     values: dict[str, Any] = {}
     normalized = text.casefold()
+    if re.fullmatch(r"\s*(?:any|no preference|doesn't matter|does not matter|flexible)\s*[.!]?\s*", normalized):
+        if current_step == "property_type":
+            values["property_type_flexible"] = True
+        elif current_step == "bhk":
+            values["bhk_flexible"] = True
+        elif current_step in {"budget", "seller_expected_price"}:
+            values["budget_flexible"] = True
+    if re.search(r"\b(?:any|no preference|doesn't matter|does not matter)\b.{0,20}\b(?:type|property)\b", normalized):
+        values["property_type_flexible"] = True
     bhk = re.search(r"\b([1-9])\s*(?:bhk|bed(?:room)?s?)\b", normalized)
     if bhk:
         values["bhk"] = int(bhk.group(1))
+        values.pop("bhk_flexible", None)
+    elif re.search(r"\b(?:any|no preference|doesn't matter|does not matter)\b.{0,20}\b(?:bhk|bedrooms?)\b", normalized):
+        values["bhk_flexible"] = True
 
     property_types = (
         (r"\b(?:apartment|flat)\b", "Apartment"),
@@ -175,6 +196,8 @@ def _extract_property_preferences(text: str) -> dict[str, Any]:
         if re.search(pattern, normalized):
             values["property_type"] = property_type
             break
+    if values.get("property_type"):
+        values.pop("property_type_flexible", None)
 
     budget = re.search(
         r"(?:under|below|less than|up to|upto|within|budget(?: is)?|price(?: is)?|₹|rs\.?|inr)?\s*"
@@ -186,6 +209,52 @@ def _extract_property_preferences(text: str) -> dict[str, Any]:
         unit = budget.group(2)
         values["budget"] = amount * (10_000_000 if unit.startswith(("c", "cr")) else 100_000)
         values["budget_currency"] = "INR"
+        values.pop("budget_flexible", None)
+    elif re.search(
+        r"\b(?:budget|price)\b.{0,20}\b(?:flexible|open|not fixed|no preference|no limit)\b|"
+        r"\b(?:no|any)\s+(?:set\s+)?(?:budget|price)\b",
+        normalized,
+    ):
+        values["budget_flexible"] = True
+
+    furnishing = re.search(r"\b(fully furnished|semi[- ]furnished|unfurnished)\b", normalized)
+    if furnishing:
+        values["furnishing"] = furnishing.group(1).replace("-", " ").title()
+    area = re.search(
+        r"\b(?:at least|minimum|over|above)\s*([0-9][0-9,]*)\s*(?:sq\.?\s*ft|sqft|square feet)\b",
+        normalized,
+    )
+    if area:
+        values["min_area"] = int(area.group(1).replace(",", ""))
+    area = re.search(
+        r"\b(?:under|below|up to|maximum|max)\s*([0-9][0-9,]*)\s*(?:sq\.?\s*ft|sqft|square feet)\b",
+        normalized,
+    )
+    if area:
+        values["max_area"] = int(area.group(1).replace(",", ""))
+    amenities = [
+        amenity
+        for pattern, amenity in (
+            (r"\bpool\b|\bswimming pool\b", "pool"),
+            (r"\bgym\b|\bfitness center\b", "gym"),
+            (r"\bparking\b", "parking"),
+            (r"\bgarden\b", "garden"),
+            (r"\blift\b|\belevator\b", "lift"),
+            (r"\bsecurity\b", "security"),
+        )
+        if re.search(pattern, normalized)
+        and not re.search(rf"\b(?:no|without)\s+(?:a\s+)?{pattern}", normalized)
+    ]
+    if amenities:
+        values["amenities"] = amenities
+
+    additional_preferences = re.search(
+        r"\b(?:with|prefer(?:ring)?|need(?:ing)?|want(?:ing)?)\s+([^.!?;]{2,120})",
+        text,
+        re.IGNORECASE,
+    )
+    if additional_preferences:
+        values["additional_requirements"] = additional_preferences.group(1).strip(" ,")
     return values
 
 
@@ -411,7 +480,20 @@ def _looks_like_sales_request(text: str) -> bool:
             text,
             re.IGNORECASE,
         )
-        or re.search(r"\b(?:callback|call back|call me|consultant|property team|real person|human|speak to someone|talk to someone)\b", text, re.IGNORECASE)
+        or re.search(
+            r"\b(?:callback|call back|call me|phone call|consultant|real person|human|"
+            r"speak to someone|talk to someone|connect me (?:with|to)|live\s*chat|"
+            r"chat with (?:a )?(?:person|colleague|team|agent))\b|"
+            r"\b(?:request|schedule|arrange|book|get|need|want).{0,30}\b(?:call|callback)\b",
+            text,
+            re.IGNORECASE,
+        )
+        or re.search(
+            r"\b(?:tell me more|property details|listing details|more details|show details|"
+            r"explore more properties|show me more properties)\b",
+            text,
+            re.IGNORECASE,
+        )
         or re.search(
             r"\b(?:looking(?:\s+for)?|search(?:ing)?\s+for|find|need|want)\b.{0,60}\b"
             r"(?:property|properties|home|house|apartment|flat|villa|land|plot|3\s*bhk|2\s*bhk)\b",
@@ -663,6 +745,25 @@ def _advance_sales_conversation_impl(
     now: datetime | None = None,
 ) -> SalesTurn | None:
     requirements = dict(enquiry.requirements or {})
+    original_search_criteria = {
+        key: requirements.get(key)
+        for key in (
+            "location",
+            "customer_intent",
+            "property_type",
+            "property_type_flexible",
+            "bhk",
+            "bhk_flexible",
+            "budget",
+            "budget_flexible",
+            "furnishing",
+            "amenities",
+            "min_area",
+            "max_area",
+            "additional_requirements",
+        )
+    }
+    original_property_type = requirements.get("property_type")
     flow = dict(requirements.get("sales_assistant") or {})
     site_visit_workflow = dict(requirements.get("site_visit_workflow") or {})
     text = message.strip()
@@ -783,8 +884,31 @@ def _advance_sales_conversation_impl(
     if location:
         requirements["location"] = location
 
-    property_preferences = _extract_property_preferences(text)
+    property_preferences = _extract_property_preferences(text, current_step=step)
     requirements.update(property_preferences)
+    if "property_type" in property_preferences:
+        requirements.pop("property_type_flexible", None)
+    if property_preferences.get("property_type_flexible") is True:
+        requirements.pop("property_type", None)
+    if "bhk" in property_preferences:
+        requirements.pop("bhk_flexible", None)
+    if property_preferences.get("bhk_flexible") is True:
+        requirements.pop("bhk", None)
+    if "budget" in property_preferences:
+        requirements.pop("budget_flexible", None)
+    if property_preferences.get("budget_flexible") is True:
+        requirements.pop("budget", None)
+        requirements.pop("budget_currency", None)
+    current_property_type = requirements.get("property_type")
+    if current_property_type != original_property_type:
+        if current_property_type in {"Plot", "Commercial"}:
+            requirements.pop("bhk", None)
+            requirements["bhk_flexible"] = True
+        elif current_property_type in {"Apartment", "Villa", "House"} and original_property_type in {
+            "Plot",
+            "Commercial",
+        }:
+            requirements.pop("bhk_flexible", None)
     if requirements.get("customer_intent") == "SELL" and "budget" in property_preferences:
         requirements["seller_expected_price"] = requirements["budget"]
     if explicit_site_visit_request and requirements.get("callback_requested") and (
@@ -906,14 +1030,46 @@ def _advance_sales_conversation_impl(
         enquiry.summary = _format_requirements_summary(requirements)
         return SalesTurn(message="", suppress_response=True)
 
-    live_chat_selected = bool(
-        step in communication_steps
-        and re.search(r"\b(?:live\s*chat|chat)\b", text, re.IGNORECASE)
+    live_chat_selected = bool(re.search(
+        r"\b(?:live\s*chat|chat with (?:a )?(?:person|colleague|team|agent))\b",
+        text,
+        re.IGNORECASE,
+    ))
+    phone_call_selected = bool(re.search(
+        r"\b(?:phone\s*call|call me|call back|callback)\b",
+        text,
+        re.IGNORECASE,
+    ))
+    callback_asked = bool(re.search(
+        r"\b(?:callback|call back|call me|phone\s*call|consultant|real person|human|"
+        r"speak to someone|talk to someone|connect me (?:with|to))\b|"
+        r"\b(?:request|schedule|arrange|book|get|need|want).{0,30}\b(?:call|callback)\b",
+        text,
+        re.IGNORECASE,
+    ))
+    property_details_requested = bool(re.search(
+        r"\b(?:details?|tell me more|more about|price|amenities|features|specifications|"
+        r"photos|images|floor plan)\b",
+        text,
+        re.IGNORECASE,
+    ))
+    explore_more_requested = bool(re.search(
+        r"\b(?:explore more|show me more|more properties|other properties|different options)\b",
+        text,
+        re.IGNORECASE,
+    ))
+    search_criteria_changed = any(
+        requirements.get(key) != original_value
+        for key, original_value in original_search_criteria.items()
     )
-    phone_call_selected = bool(
-        step in communication_steps | {"live_chat_contact"}
-        and re.search(r"\b(?:phone\s*call|call me|call back|callback)\b", text, re.IGNORECASE)
-    )
+    if live_chat_selected and phone_call_selected:
+        flow.update(status="active", step="communication_selection")
+        requirements["sales_assistant"] = flow
+        enquiry.requirements = requirements
+        return SalesTurn(
+            message=_COMMUNICATION_PROMPT,
+            actions=list(_COMMUNICATION_ACTIONS),
+        )
     if step == "live_chat_contact":
         if phone_call_selected:
             requirements.pop("live_chat_requested", None)
@@ -938,7 +1094,7 @@ def _advance_sales_conversation_impl(
                 response = "Before I connect you, may I have a valid mobile number or email address?"
             return SalesTurn(message=response)
 
-    if step in communication_steps and affirmative:
+    if step in communication_steps and affirmative and not search_criteria_changed:
         flow.update(status="active", step="communication_selection")
         requirements["sales_assistant"] = flow
         enquiry.requirements = requirements
@@ -949,7 +1105,16 @@ def _advance_sales_conversation_impl(
             actions=list(_COMMUNICATION_ACTIONS),
         )
 
-    if step in communication_steps and not live_chat_selected and not phone_call_selected:
+    if (
+        step in communication_steps
+        and not live_chat_selected
+        and not phone_call_selected
+        and not callback_asked
+        and not site_visit_requested
+        and not property_details_requested
+        and not explore_more_requested
+        and not search_criteria_changed
+    ):
         flow.update(status="active", step="communication_selection")
         requirements["sales_assistant"] = flow
         enquiry.requirements = requirements
@@ -958,12 +1123,6 @@ def _advance_sales_conversation_impl(
             actions=list(_COMMUNICATION_ACTIONS),
         )
 
-    callback_asked = bool(re.search(
-        r"\b(?:callback|call back|call me|consultant|property team|real person|human|"
-        r"speak to someone|talk to someone|connect me with|phone\s*call)\b",
-        text,
-        re.IGNORECASE,
-    ))
     callback_confirmed = False
     if (
         (phone_call_selected or callback_asked)
@@ -990,7 +1149,11 @@ def _advance_sales_conversation_impl(
             "UNAVAILABLE",
         }:
             requirements.pop("live_chat_workflow", None)
-    if (phone_call_selected or callback_asked) and not requirements.get("callback_requested"):
+    if (
+        not live_chat_selected
+        and (phone_call_selected or callback_asked)
+        and not requirements.get("callback_requested")
+    ):
         _start_callback_request(enquiry, requirements, flow)
         if not requirements.get("interested_property_ids"):
             requirements["interested_property_ids"] = list(
@@ -1113,37 +1276,16 @@ def _advance_sales_conversation_impl(
             enquiry.requirements = requirements
             return SalesTurn(message=str(callback["clarification"]))
 
+    if property_details_requested or explore_more_requested:
+        requirements["sales_assistant"] = flow
+        enquiry.requirements = requirements
+        return None
+
     properties: list[dict[str, Any]] = []
     actions: list[dict[str, str]] = []
     followup_message: str | None = None
     followup_actions: list[dict[str, str]] = []
-    if not requirements.get("customer_name") and not site_visit_requested:
-        flow.update(status="active", step="name")
-        response = "Sure sir, may I know your name?"
-    elif not requirements.get("location"):
-        flow.update(status="active", step="location")
-        response = "Which area or city are you interested in?"
-    elif not requirements.get("customer_intent") and not site_visit_requested:
-        flow.update(status="active", step="intent")
-        response = (
-            f"Are you looking to buy, sell or rent in {requirements['location']}, "
-            f"{requirements['customer_name']}?"
-        )
-    elif (
-        not site_visit_requested
-        and requirements.get("customer_intent") == "SELL"
-        and not requirements.get("property_type")
-    ):
-        flow.update(status="active", step="seller_property_type")
-        response = "What type of property are you looking to sell, such as an apartment, house, or plot?"
-    elif (
-        not site_visit_requested
-        and requirements.get("customer_intent") == "SELL"
-        and not requirements.get("seller_expected_price")
-    ):
-        flow.update(status="active", step="seller_expected_price")
-        response = "What is your expected selling price?"
-    elif callback_pending and not requirements.get("preferred_callback_at"):
+    if callback_pending and not requirements.get("preferred_callback_at"):
         flow.update(status="active", step="callback_time")
         response = "Certainly! May I know your availability for the call?"
     elif callback_pending and not requirements.get("phone") and not requirements.get("email"):
@@ -1196,6 +1338,67 @@ def _advance_sales_conversation_impl(
         enquiry.category = "sales"
         enquiry.summary = _format_requirements_summary(requirements)
         return SalesTurn(message=response, should_sync=True)
+    elif not requirements.get("customer_name") and not site_visit_requested:
+        flow.update(status="active", step="name")
+        location = requirements.get("location")
+        response = (
+            f"Sure! I'd be happy to help you find a property in {location}. May I know your name?"
+            if location
+            else "Sure! I'd be happy to help you find a property. May I know your name?"
+        )
+    elif not requirements.get("location"):
+        flow.update(status="active", step="location")
+        name = requirements.get("customer_name")
+        response = (
+            f"Nice to meet you, {name}! Which area or city are you interested in?"
+            if name
+            else "Which area or city are you interested in?"
+        )
+    elif not requirements.get("customer_intent") and not site_visit_requested:
+        flow.update(status="active", step="intent")
+        response = (
+            f"Nice to meet you, {requirements['customer_name']}! Are you looking to buy, sell, "
+            f"or rent a property in {requirements['location']}?"
+        )
+    elif (
+        not site_visit_requested
+        and requirements.get("customer_intent") == "SELL"
+        and not requirements.get("property_type")
+    ):
+        flow.update(status="active", step="seller_property_type")
+        response = "What type of property are you looking to sell, such as an apartment, house, or plot?"
+    elif (
+        not site_visit_requested
+        and requirements.get("customer_intent") == "SELL"
+        and not requirements.get("seller_expected_price")
+    ):
+        flow.update(status="active", step="seller_expected_price")
+        response = "What is your expected selling price?"
+    elif (
+        not site_visit_requested
+        and requirements.get("customer_intent") in {"BUY", "RENT"}
+        and not requirements.get("property_type")
+        and not requirements.get("property_type_flexible")
+    ):
+        flow.update(status="active", step="property_type")
+        response = "Great! What type of property are you interested in?"
+    elif (
+        not site_visit_requested
+        and requirements.get("customer_intent") in {"BUY", "RENT"}
+        and requirements.get("property_type") in {"Apartment", "Villa", "House"}
+        and not requirements.get("bhk")
+        and not requirements.get("bhk_flexible")
+    ):
+        flow.update(status="active", step="bhk")
+        response = "Do you have a preferred BHK configuration?"
+    elif (
+        not site_visit_requested
+        and requirements.get("customer_intent") in {"BUY", "RENT"}
+        and not requirements.get("budget")
+        and not requirements.get("budget_flexible")
+    ):
+        flow.update(status="active", step="budget")
+        response = "Certainly! What's your approximate budget?"
     else:
         intent = requirements.get("customer_intent")
         if intent in {"BUY", "RENT"} or (site_visit_requested and not intent):
@@ -1209,9 +1412,14 @@ def _advance_sales_conversation_impl(
                 "property_type": requirements.get("property_type"),
                 "bhk": requirements.get("bhk"),
                 "max_budget": requirements.get("budget"),
+                "min_area": requirements.get("min_area"),
+                "max_area": requirements.get("max_area"),
+                "furnishing": requirements.get("furnishing"),
+                "amenities": requirements.get("amenities"),
             }
-            search_key = "|".join(str(filters[key] or "") for key in ("location", "transaction_type", "property_type", "bhk", "max_budget"))
+            search_key = json.dumps(filters, sort_keys=True, separators=(",", ":"))
             if flow.get("last_search_key") != search_key or explicit_site_visit_request:
+                previous_search = bool(flow.get("last_search_key"))
                 for key in (
                     "interested_property_ids",
                     "interested_property_refs",
@@ -1237,6 +1445,7 @@ def _advance_sales_conversation_impl(
                 ]
                 properties = _deduplicate_cross_source_properties(eligible_properties)
                 flow["last_search_key"] = search_key
+                flow["previous_search"] = previous_search
                 flow["inventory_status"] = inventory.get("crm_status")
                 requirements["recommended_property_ids"] = [
                     str(item.get("property_id") or item.get("id"))
@@ -1265,15 +1474,27 @@ def _advance_sales_conversation_impl(
 
             crm_status = inventory.get("crm_status")
             if crm_status in {"unavailable", "not_configured"}:
-                response = "I can't access current property listings right now."
+                response = (
+                    "I can't access live property listings right now. Any Haven demo listings are "
+                    "illustrative and aren't verified available properties."
+                )
             elif properties:
                 response = (
-                    f"Here are the properties available in {requirements['location']}."
+                    f"Here are updated properties matching your preferences in {requirements['location']}."
+                    if flow.get("previous_search")
+                    else f"Perfect! Let me find matching properties in {requirements['location']}."
                 )
-            elif crm_status in {"unavailable", "not_configured"}:
-                response = "I can't access current property listings right now."
+            elif inventory.get("demo_total"):
+                response = (
+                    f"I couldn't find matching live CRM properties in {requirements['location']}. "
+                    "I found only illustrative demo listings, which aren't verified available properties. "
+                    "Would you like to adjust your budget or preferences?"
+                )
             else:
-                response = f"I couldn't find a matching available property in {requirements['location']} right now."
+                response = (
+                    f"I couldn't find live CRM properties matching those preferences in "
+                    f"{requirements['location']}. Would you like to adjust your budget or preferences?"
+                )
             if not site_visit_requested:
                 followup_message = (
                     _COMMUNICATION_PROMPT

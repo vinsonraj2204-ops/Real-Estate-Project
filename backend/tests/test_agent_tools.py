@@ -6,7 +6,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from backend.app.database import Base
-from backend.app.models import ChatMessage, Conversation, IntegrationOutbox, Property
+from backend.app.models import ChatMessage, Conversation, Enquiry, IntegrationOutbox, Property
 from backend.app.seed import seed_properties
 from backend.app.seed import DEMO_PROPERTIES
 from backend.app import agent
@@ -760,7 +760,7 @@ def test_respond_allows_more_than_six_sequential_tool_turns(monkeypatch):
     db.close()
 
 
-def test_respond_searches_extracted_location_when_model_skips_search_tool(monkeypatch):
+def test_respond_does_not_search_after_extracting_location_without_requirements(monkeypatch):
     db = make_db()
     tool_responses = [
         SimpleNamespace(
@@ -784,7 +784,7 @@ def test_respond_searches_extracted_location_when_model_skips_search_tool(monkey
             candidates=[
                 SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(function_call=None)]))
             ],
-            text="I found listings matching your location.",
+            text="May I know your name?",
         ),
     ]
     searched_filters = []
@@ -815,14 +815,69 @@ def test_respond_searches_extracted_location_when_model_skips_search_tool(monkey
 
     answer, properties = agent.respond(db, "test-conversation")
 
-    assert answer == "I found listings matching your location."
-    assert searched_filters[0]["location"] == "Saidapet, Chennai"
-    assert {item["property_ref"] for item in properties} == {"demo:CHN-019", "crm:crm-saidapet"}
-    assert {item["source"] for item in properties} == {"haven_demo", "crm"}
+    assert answer == "May I know your name?"
+    assert searched_filters == []
+    assert properties == []
+    enquiry = db.query(Enquiry).filter_by(conversation_id="test-conversation").one()
+    assert enquiry.requirements["location"] == "Saidapet, Chennai"
     db.close()
 
 
-def test_respond_searches_when_message_is_only_a_location(monkeypatch):
+def test_respond_includes_saved_crm_listing_refs_for_property_detail_requests(monkeypatch):
+    db = make_db()
+    enquiry = Enquiry(
+        conversation_id="test-conversation",
+        phone="+919876543210",
+        requirements={
+            "location": "Porur",
+            "customer_intent": "BUY",
+            "property_type": "Apartment",
+            "bhk": 2,
+            "budget": 6_000_000,
+            "recommended_properties": [{
+                "property_id": "crm-porur-1",
+                "property_ref": "crm:crm-porur-1",
+                "name": "Porur Heights",
+            }],
+        },
+    )
+    db.add(enquiry)
+    db.commit()
+    db.add(ChatMessage(
+        conversation_id="test-conversation",
+        role="user",
+        content="Can you tell me more about Porur Heights?",
+    ))
+    db.commit()
+    captured = []
+
+    class FakeModels:
+        def generate_content(self, **kwargs):
+            captured.append(kwargs)
+            return SimpleNamespace(
+                candidates=[SimpleNamespace(content=SimpleNamespace(parts=[]))],
+                text="I can share more details about that listing.",
+            )
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(
+        agent.genai,
+        "Client",
+        lambda **kwargs: SimpleNamespace(models=FakeModels()),
+    )
+
+    answer, properties = agent.respond(db, "test-conversation")
+
+    context = captured[0]["contents"][0].parts[0].text
+    assert answer == "I can share more details about that listing."
+    assert properties == []
+    assert "crm:crm-porur-1" in context
+    assert "Porur Heights" in context
+    assert "+919876543210" not in context
+    db.close()
+
+
+def test_respond_does_not_search_when_message_is_only_a_location(monkeypatch):
     db = make_db()
     db.add(ChatMessage(conversation_id="test-conversation", role="user", content="Saidapet, Chennai"))
     db.commit()
@@ -831,7 +886,7 @@ def test_respond_searches_when_message_is_only_a_location(monkeypatch):
             candidates=[
                 SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(function_call=None)]))
             ],
-            text="I found a matching CRM listing.",
+            text="What type of property are you looking for in Saidapet?",
         )
     ]
     searched_filters = []
@@ -862,9 +917,9 @@ def test_respond_searches_when_message_is_only_a_location(monkeypatch):
 
     answer, properties = agent.respond(db, "test-conversation")
 
-    assert answer == "I found a matching CRM listing."
-    assert searched_filters[0]["location"] == "Saidapet, Chennai"
-    assert {item["property_ref"] for item in properties} == {"demo:CHN-019", "crm:crm-saidapet"}
+    assert answer == "What type of property are you looking for in Saidapet?"
+    assert searched_filters == []
+    assert properties == []
     db.close()
 
 
