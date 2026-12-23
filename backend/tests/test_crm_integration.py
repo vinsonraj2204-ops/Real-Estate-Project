@@ -1099,6 +1099,110 @@ def test_ordinary_ai_chat_issues_a_customer_session_and_rejects_missing_token(mo
     assert error.value.status_code == 401
 
 
+def test_chat_uses_the_approved_first_greeting_once(monkeypatch, db):
+    from backend.app import main
+
+    monkeypatch.setattr(main, "queue_conversation_sync", lambda *_args: 1)
+    monkeypatch.setattr(
+        main,
+        "get_crm_conversation_state",
+        lambda *_args: {"mode": "ai", "version": 1, "waiting_for_employee": False},
+    )
+    monkeypatch.setattr(
+        main,
+        "generate_response",
+        lambda *_args: ("Welcome back. What can I help you with?", []),
+    )
+
+    greeting = chat(ChatRequest(message="Hi"), db)
+    followup = chat(
+        ChatRequest(
+            conversation_id=greeting["conversation_id"],
+            customer_session_token=greeting["customer_session_token"],
+            message="Hi",
+        ),
+        db,
+    )
+
+    assert greeting["message"] == "Hi! I'm from RE Firm. How can I help you today?"
+    assert greeting["response_role"] == "assistant"
+    assert followup["message"] == "Welcome back. What can I help you with?"
+
+
+@pytest.mark.parametrize("crm_available", [True, False])
+def test_callback_confirmation_depends_on_existing_crm_sync_result(monkeypatch, db, crm_available):
+    from backend.app import main
+
+    conversation = db.get(Conversation, "integration-conversation")
+    enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == conversation.id))
+    enquiry.customer_name = "Josh"
+    enquiry.phone = "+919876543210"
+    enquiry.email = "josh@example.com"
+    enquiry.category = "sales"
+    enquiry.requirements = {
+        "customer_name": "Josh",
+        "phone": "+919876543210",
+        "email": "josh@example.com",
+        "location": "Porur",
+        "customer_intent": "BUY",
+        "transaction_type": "sale",
+        "callback_requested": True,
+        "preferred_callback_date": "2026-12-24",
+        "preferred_callback_time": "16:00",
+        "preferred_callback_at": "2026-12-24T10:30:00+00:00",
+        "preferred_callback_timezone": "Asia/Kolkata",
+        "sales_assistant": {
+            "status": "active",
+            "step": "complete",
+            "crm_sync_status": "pending",
+        },
+    }
+    db.commit()
+    sync_calls = []
+    handoff_calls = []
+    monkeypatch.setattr(main, "queue_conversation_sync", lambda *_args: 1)
+    monkeypatch.setattr(
+        main,
+        "get_crm_conversation_state",
+        lambda *_args: {"mode": "ai", "version": 1, "waiting_for_employee": False},
+    )
+
+    def sync(_db, conversation_id):
+        sync_calls.append(conversation_id)
+        if not crm_available:
+            raise crm_integration.CRMRequestError("CRM unavailable.")
+        return {"mode": "ai", "waiting_for_employee": False}
+
+    def handoff(*_args):
+        handoff_calls.append(True)
+        return {"mode": "human", "waiting_for_employee": True}
+
+    monkeypatch.setattr(main, "sync_crm_conversation_now", sync)
+    monkeypatch.setattr(main, "request_crm_conversation_handoff", handoff)
+
+    result = chat(
+        ChatRequest(conversation_id=conversation.id, message="Thanks"),
+        db,
+    )
+
+    assert sync_calls == [conversation.id]
+    assert handoff_calls == []
+    if crm_available:
+        assert result["message"] == (
+            "Good to know, sir! My colleague will connect with you at your preferred time. "
+            "Have a good day! Would you like to know anything else, sir?"
+        )
+        assert result["crm_sync_status"] == "saved"
+        assert result["control"] == "ai"
+        assert enquiry.requirements["sales_assistant"]["step"] == "after_callback"
+    else:
+        assert "has not confirmed receipt" in result["message"]
+        assert "My colleague will connect with you" not in result["message"]
+        assert result["crm_sync_status"] == "retry_required"
+        assert result["retry_available"] is True
+        assert enquiry.requirements["sales_assistant"]["crm_sync_status"] == "failed"
+
+
 def test_channel_ingress_is_authenticated_and_idempotent(monkeypatch, db):
     integration_token = "test-channel-integration-token-1234567890"
     monkeypatch.setenv("CRM_INTEGRATION_TOKEN", integration_token)

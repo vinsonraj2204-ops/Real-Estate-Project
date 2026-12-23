@@ -36,13 +36,13 @@ def test_buyer_flow_collects_name_intent_and_searches_crm_and_demo_listings(db, 
         db, enquiry, "I'm looking for a 3 BHK apartment in Porur under ₹1 crore.",
         "Asia/Kolkata", now=now,
     )
-    assert turn.message == "I'd be happy to help in Porur. What name should I use?"
+    assert turn.message == "Sure sir, may I know your name?"
     assert enquiry.requirements["location"] == "Porur"
     assert enquiry.requirements["bhk"] == 3
     assert enquiry.requirements["budget"] == 10_000_000
 
     turn = advance_sales_conversation(db, enquiry, "Josh", "Asia/Kolkata", now=now)
-    assert "buy, sell, or rent" in turn.message
+    assert turn.message == "Are you looking to sell or buy a property in Porur?"
     assert enquiry.customer_name == "Josh"
 
     search_calls = []
@@ -105,7 +105,9 @@ def test_buyer_flow_collects_name_intent_and_searches_crm_and_demo_listings(db, 
     turn = advance_sales_conversation(db, enquiry, "Looking to buy in Porur.", "Asia/Kolkata", now=now)
 
     assert turn.properties == [crm_property, sample_property]
-    assert "1 current listing and 1 illustrative sample listing" in turn.message
+    assert "Here are the properties available in Porur." in turn.message
+    assert "1 CRM listing and 1 HAVEN demo listing" in turn.message
+    assert "Can I connect you with my colleague for your better understanding?" in turn.message
     assert search_calls == [({
         "location": "Porur",
         "transaction_type": "sale",
@@ -116,8 +118,160 @@ def test_buyer_flow_collects_name_intent_and_searches_crm_and_demo_listings(db, 
     assert enquiry.requirements["recommended_property_ids"] == ["crm-porur-1", "demo-porur-2"]
 
     turn = advance_sales_conversation(db, enquiry, "Yes", "Asia/Kolkata", now=now)
-    assert "what day and specific time" in turn.message.casefold()
+    assert turn.message == "May I know your availability for a call?"
     assert "interested_property_ids" not in enquiry.requirements
+
+
+def test_tl_buyer_flow_includes_all_deduplicated_mixed_source_results(db, monkeypatch):
+    enquiry = enquiry_for(db)
+    crm_properties = [
+        {
+            "property_id": f"crm-{index}",
+            "property_ref": f"crm:crm-{index}",
+            "source": "crm",
+            "name": f"Porur Home {index}",
+            "location": "Porur",
+            "property_type": "Apartment",
+            "availability": "Available",
+        }
+        for index in range(1, 6)
+    ]
+    demo_properties = [
+        {
+            **crm_properties[0],
+            "property_id": "demo-duplicate",
+            "property_ref": "demo:demo-duplicate",
+            "source": "haven_demo",
+            "demo_data": True,
+        },
+        *[
+            {
+                "property_id": f"demo-{index}",
+                "property_ref": f"demo:demo-{index}",
+                "source": "haven_demo",
+                "demo_data": True,
+                "name": f"Porur Demo Home {index}",
+                "location": "Porur",
+                "property_type": "Apartment",
+                "availability": "Available",
+            }
+            for index in range(1, 4)
+        ],
+    ]
+    monkeypatch.setattr(
+        sales_flow,
+        "search_inventory",
+        lambda *_args, **_kwargs: {
+            "properties": crm_properties + demo_properties,
+            "crm_status": "connected",
+        },
+    )
+    now = datetime(2026, 12, 23, 8, 0, tzinfo=ZoneInfo("UTC"))
+
+    turn = advance_sales_conversation(
+        db, enquiry, "I'm looking for a property at Porur.", "Asia/Kolkata", now=now
+    )
+    assert turn.message == "Sure sir, may I know your name?"
+    turn = advance_sales_conversation(db, enquiry, "Josh", "Asia/Kolkata", now=now)
+    assert turn.message == "Are you looking to sell or buy a property in Porur?"
+    turn = advance_sales_conversation(
+        db, enquiry, "I'm looking to buy in Porur.", "Asia/Kolkata", now=now
+    )
+    assert len(turn.properties) == 8
+    assert sum(item.get("demo_data") is True for item in turn.properties) == 3
+    assert len({item["name"] for item in turn.properties}) == 8
+    assert "Here are the properties available in Porur." in turn.message
+    assert "5 CRM listings and 3 HAVEN demo listings" in turn.message
+    assert "Can I connect you with my colleague for your better understanding?" in turn.message
+
+    turn = advance_sales_conversation(db, enquiry, "Yes", "Asia/Kolkata", now=now)
+    assert turn.message == "May I know your availability for a call?"
+    turn = advance_sales_conversation(
+        db,
+        enquiry,
+        "3:00 PM today for Porur Home 2",
+        "Asia/Kolkata",
+        now=now,
+    )
+    assert "23 December 2026 at 3:00 PM IST" in turn.message
+    assert "May I have your phone number and email address?" in turn.message
+    assert enquiry.requirements["selected_property_id"] == "crm-2"
+
+    turn = advance_sales_conversation(
+        db,
+        enquiry,
+        "+91 98765 43210 and josh@example.com",
+        "Asia/Kolkata",
+        now=now,
+    )
+    assert turn.should_sync is True
+    assert turn.should_handoff is False
+    assert enquiry.requirements["phone"] == "+919876543210"
+    assert enquiry.requirements["email"] == "josh@example.com"
+    assert enquiry.requirements["preferred_callback_date"] == "2026-12-23"
+    assert enquiry.requirements["preferred_callback_time"] == "15:00"
+    assert enquiry.requirements["selected_property_id"] == "crm-2"
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        ("Yes", "Sure sir! What else can I help you with?"),
+        ("No", "Thank you for your time, sir. Have a wonderful day!"),
+    ],
+)
+def test_post_callback_yes_and_no_responses(db, answer, expected):
+    enquiry = enquiry_for(db)
+    enquiry.customer_name = "Josh"
+    enquiry.requirements = {
+        "sales_assistant": {
+            "status": "complete",
+            "step": "after_callback",
+            "crm_sync_status": "saved",
+        }
+    }
+
+    turn = advance_sales_conversation(db, enquiry, answer, "Asia/Kolkata")
+
+    assert turn.message == expected
+
+
+def test_post_callback_followup_does_not_resubmit_saved_callback(db, monkeypatch):
+    enquiry = enquiry_for(db)
+    enquiry.customer_name = "Josh"
+    enquiry.requirements = {
+        "location": "Porur",
+        "customer_intent": "BUY",
+        "transaction_type": "sale",
+        "callback_requested": True,
+        "phone": "+919876543210",
+        "email": "josh@example.com",
+        "preferred_callback_date": "2026-12-23",
+        "preferred_callback_time": "15:00",
+        "preferred_callback_at": "2026-12-23T15:00:00+05:30",
+        "preferred_callback_timezone": "Asia/Kolkata",
+        "sales_assistant": {
+            "status": "complete",
+            "step": "after_callback",
+            "crm_sync_status": "saved",
+            "last_search_key": "Porur|sale|||",
+        },
+    }
+    search_calls = []
+    monkeypatch.setattr(
+        sales_flow,
+        "search_inventory",
+        lambda *_args, **_kwargs: search_calls.append(True),
+    )
+
+    turn = advance_sales_conversation(db, enquiry, "Yes", "Asia/Kolkata")
+    assert turn.message == "Sure sir! What else can I help you with?"
+    turn = advance_sales_conversation(
+        db, enquiry, "Tell me more about Porur Home", "Asia/Kolkata"
+    )
+
+    assert turn is None
+    assert search_calls == []
 
 
 def test_site_visit_request_searches_properties_without_assuming_buy_or_sell(db, monkeypatch):
@@ -140,7 +294,7 @@ def test_site_visit_request_searches_properties_without_assuming_buy_or_sell(db,
     first_turn = advance_sales_conversation(
         db, enquiry, "I want to book a site visit in Porur.", "Asia/Kolkata",
     )
-    assert "name should I use" in first_turn.message
+    assert first_turn.message == "Sure sir, may I know your name?"
 
     turn = advance_sales_conversation(db, enquiry, "Josh", "Asia/Kolkata")
 
@@ -195,7 +349,8 @@ def test_callback_requests_use_asia_kolkata_even_when_customer_browser_is_elsewh
         now=now,
     )
 
-    assert turn.message.startswith("What phone number")
+    assert "I have your availability as 24 December 2026 at 4:00 PM IST." in turn.message
+    assert "May I have your phone number and email address?" in turn.message
     assert enquiry.requirements["preferred_callback_date"] == "2026-12-24"
     assert enquiry.requirements["preferred_callback_time"] == "16:00"
     assert enquiry.requirements["preferred_callback_at"] == "2026-12-24T10:30:00+00:00"
@@ -234,7 +389,7 @@ def test_invalid_phone_and_email_do_not_discard_previously_collected_details(db)
 
     turn = advance_sales_conversation(db, enquiry, "josh@example.com", "Asia/Kolkata")
     assert turn.should_sync is True
-    assert turn.should_handoff is True
+    assert turn.should_handoff is False
     assert enquiry.email == "josh@example.com"
 
 
@@ -268,7 +423,7 @@ def test_sell_request_offers_consultant_without_searching_inventory(db, monkeypa
         "Asia/Kolkata",
     )
 
-    assert "consultant" in turn.message
+    assert "property consultant" in turn.message
     assert enquiry.requirements["seller_property_details"] == "It is 1200 sq ft and needs minor repairs."
     assert turn.properties == []
 
@@ -276,9 +431,9 @@ def test_sell_request_offers_consultant_without_searching_inventory(db, monkeypa
 @pytest.mark.parametrize(
     ("crm_status", "expected_text"),
     [
-        ("connected", "illustrative sample listing"),
-        ("unavailable", "sample availability cannot be confirmed"),
-        ("not_configured", "sample availability cannot be confirmed"),
+        ("connected", "illustrative"),
+        ("unavailable", "live availability cannot be confirmed"),
+        ("not_configured", "live availability cannot be confirmed"),
     ],
 )
 def test_missing_or_unavailable_live_inventory_preserves_available_demo_results(
@@ -342,4 +497,4 @@ def test_customer_can_start_a_second_enquiry_without_repeating_their_name(db, mo
     assert "callback_requested" not in enquiry.requirements
     assert "preferred_callback_at" not in enquiry.requirements
     assert "interested_property_ids" not in enquiry.requirements
-    assert "consultant" in turn.message
+    assert "Can I connect you with my colleague" in turn.message

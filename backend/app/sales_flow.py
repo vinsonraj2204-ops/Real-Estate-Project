@@ -418,6 +418,14 @@ def _format_requirements_summary(requirements: dict[str, Any]) -> str:
     return "; ".join(parts)[:2000]
 
 
+def _format_callback_confirmation(requirements: dict[str, Any]) -> str:
+    callback_at = datetime.fromisoformat(str(requirements["preferred_callback_at"]))
+    local_callback = callback_at.astimezone(ZoneInfo(_CALLBACK_TIMEZONE))
+    date_label = local_callback.strftime("%d %B %Y").lstrip("0")
+    time_label = local_callback.strftime("%I:%M %p").lstrip("0")
+    return f"I have your availability as {date_label} at {time_label} IST. "
+
+
 def build_handoff_summary(enquiry: Enquiry) -> str:
     requirements = dict(enquiry.requirements or {})
     flow = requirements.get("sales_assistant") or {}
@@ -456,6 +464,33 @@ def advance_sales_conversation(
     step = flow.get("step", "")
     is_retry = step == "crm_retry"
     active = flow.get("status") == "active" or is_retry
+    affirmative = bool(re.fullmatch(
+        r"\s*(?:yes|yeah|yep|sure|please|yes please|that would be great)[.! ]*\s*",
+        text,
+        re.IGNORECASE,
+    ))
+    affirmative_with_detail = bool(re.match(
+        r"\s*(?:yes|yeah|yep|sure|please|that would be great)\b",
+        text,
+        re.IGNORECASE,
+    ))
+    negative = bool(re.fullmatch(
+        r"\s*(?:no|no thanks|no thank you|not now|maybe later)[.! ]*\s*",
+        text,
+        re.IGNORECASE,
+    ))
+
+    if step == "after_callback" and affirmative:
+        flow.update(status="active", step="continue")
+        requirements["sales_assistant"] = flow
+        enquiry.requirements = requirements
+        return SalesTurn(message="Sure sir! What else can I help you with?")
+    if step == "after_callback" and negative:
+        flow.update(status="complete", step="finished")
+        requirements["sales_assistant"] = flow
+        enquiry.requirements = requirements
+        return SalesTurn(message="Thank you for your time, sir. Have a wonderful day!")
+
     if not active and not _looks_like_sales_request(text):
         return None
     if flow.get("status") == "complete" and _looks_like_sales_request(text):
@@ -464,7 +499,8 @@ def advance_sales_conversation(
             "property_type", "bhk", "budget", "budget_currency", "callback_requested",
             "preferred_callback_date", "preferred_callback_time", "preferred_callback_at",
             "preferred_callback_timezone", "recommended_property_ids", "recommended_property_refs",
-            "interested_property_ids", "interested_property_refs", "site_visit_requested",
+            "recommended_properties", "interested_property_ids", "interested_property_refs",
+            "selected_property_id", "selected_property_ref", "site_visit_requested",
             "seller_property_details", "seller_property_details_collected",
         ):
             requirements.pop(key, None)
@@ -524,17 +560,36 @@ def advance_sales_conversation(
     if contact.get("email"):
         enquiry.email = contact["email"]
 
-    for property_ref in requirements.get("recommended_property_refs", []):
-        if property_ref and property_ref.casefold() in text.casefold():
-            property_id = property_ref.split(":", 1)[-1]
+    recommended_properties = requirements.get("recommended_properties", [])
+    for property_item in recommended_properties if isinstance(recommended_properties, list) else []:
+        if not isinstance(property_item, dict):
+            continue
+        property_ref = str(property_item.get("property_ref") or "")
+        property_name = str(property_item.get("name") or "").strip()
+        name_matches = bool(
+            property_name
+            and re.search(
+                rf"(?<!\w){re.escape(property_name)}(?!\w)",
+                text,
+                re.IGNORECASE,
+            )
+        )
+        if (property_ref and property_ref.casefold() in text.casefold()) or name_matches:
+            property_id = str(property_item.get("property_id") or "")
+            if not property_id and property_ref:
+                property_id = property_ref.split(":", 1)[-1]
             interested = list(requirements.get("interested_property_ids", []))
-            if property_id not in interested:
+            if property_id and property_id not in interested:
                 interested.append(property_id)
             requirements["interested_property_ids"] = interested
             interested_refs = list(requirements.get("interested_property_refs", []))
-            if property_ref not in interested_refs:
+            if property_ref and property_ref not in interested_refs:
                 interested_refs.append(property_ref)
             requirements["interested_property_refs"] = interested_refs
+            if property_id:
+                requirements["selected_property_id"] = property_id
+            if property_ref:
+                requirements["selected_property_ref"] = property_ref
             break
 
     callback_asked = bool(re.search(
@@ -543,21 +598,22 @@ def advance_sales_conversation(
         text,
         re.IGNORECASE,
     ))
-    affirmative = bool(re.fullmatch(r"\s*(?:yes|yeah|yep|sure|please|yes please|that would be great)[.! ]*\s*", text, re.IGNORECASE))
-    negative = bool(re.fullmatch(r"\s*(?:no|no thanks|no thank you|not now|maybe later)[.! ]*\s*", text, re.IGNORECASE))
-    if callback_asked or (step == "consultant" and affirmative):
+    callback_confirmed = False
+    if callback_asked or (step == "consultant" and affirmative_with_detail):
         requirements["callback_requested"] = True
     if requirements.get("callback_requested"):
         requirements["preferred_callback_timezone"] = _CALLBACK_TIMEZONE
+    callback_pending = bool(requirements.get("callback_requested")) and (
+        flow.get("crm_sync_status") != "saved"
+    )
     if step == "consultant" and negative:
-        flow.update(status="complete", step="complete", crm_sync_status="pending")
+        flow.update(status="active", step="continue", consultant_declined=True)
         requirements["sales_assistant"] = flow
         enquiry.requirements = requirements
         enquiry.category = "sales"
         enquiry.summary = _format_requirements_summary(requirements)
         return SalesTurn(
-            message="No problem. Your property enquiry is saved in this conversation. If you'd like our property team to contact you later, just let me know.",
-            should_sync=True,
+            message="Of course, sir. I'm here to help. What would you like to know about these properties?",
         )
 
     if is_retry:
@@ -573,7 +629,6 @@ def advance_sales_conversation(
         return SalesTurn(
             message="I’m trying to save your enquiry now.",
             should_sync=True,
-            should_handoff=bool(requirements.get("callback_requested")),
         )
 
     callback_time_supplied = bool(re.search(
@@ -584,7 +639,7 @@ def advance_sales_conversation(
         text,
         re.IGNORECASE,
     ))
-    if requirements.get("callback_requested") and (step == "callback_time" or callback_time_supplied):
+    if callback_pending and (step == "callback_time" or callback_time_supplied):
         callback = parse_callback_window(
             text,
             _CALLBACK_TIMEZONE,
@@ -598,6 +653,7 @@ def advance_sales_conversation(
             requirements["preferred_callback_time"] = callback["time"]
         if callback["at"]:
             requirements["preferred_callback_at"] = callback["at"]
+            callback_confirmed = True
         if callback["clarification"]:
             flow.update(status="active", step="callback_time")
             requirements["sales_assistant"] = flow
@@ -610,10 +666,10 @@ def advance_sales_conversation(
         response = "Which area or city are you interested in?"
     elif not requirements.get("customer_name"):
         flow.update(status="active", step="name")
-        response = f"I'd be happy to help in {requirements['location']}. What name should I use?"
+        response = "Sure sir, may I know your name?"
     elif not requirements.get("customer_intent") and not requirements.get("site_visit_requested"):
         flow.update(status="active", step="intent")
-        response = f"Nice to meet you, {requirements['customer_name']}! Are you looking to buy, sell, or rent in {requirements['location']}?"
+        response = f"Are you looking to sell or buy a property in {requirements['location']}?"
     elif requirements.get("customer_intent") == "SELL" and not requirements.get("property_type"):
         flow.update(status="active", step="seller_property_type")
         response = "What type of property are you looking to sell, such as an apartment, house, or plot?"
@@ -623,29 +679,37 @@ def advance_sales_conversation(
     ):
         flow.update(status="active", step="seller_details")
         response = "What else should we tell our property team about it, such as its size, condition, or key features?"
-    elif requirements.get("callback_requested") and not requirements.get("preferred_callback_at"):
+    elif callback_pending and not requirements.get("preferred_callback_at"):
         flow.update(status="active", step="callback_time")
-        response = "What day and specific time would be convenient for our consultant to call?"
-    elif requirements.get("callback_requested") and not requirements.get("phone"):
+        response = "May I know your availability for a call?"
+    elif callback_pending and not requirements.get("phone"):
         flow.update(status="active", step="phone")
         if phone_invalid:
             response = "That phone number doesn't look valid. Please include the country code, for example +91 98765 43210."
         else:
-            response = "What phone number should our consultant use? Please include the country code."
-    elif requirements.get("callback_requested") and not requirements.get("email"):
+            response = (
+                f"{_format_callback_confirmation(requirements)}May I have your phone number and email address?"
+                if callback_confirmed
+                else "May I have your phone number and email address?"
+            )
+    elif callback_pending and not requirements.get("email"):
         flow.update(status="active", step="email")
         if email_invalid:
             response = "That email address doesn't look valid. Please enter a valid email address."
         else:
-            response = "What email address should we include with your enquiry?"
-    elif requirements.get("callback_requested"):
+            response = (
+                f"{_format_callback_confirmation(requirements)}May I have your email address?"
+                if callback_confirmed
+                else "May I have your email address?"
+            )
+    elif callback_pending:
         flow.update(status="complete", step="complete", crm_sync_status="pending")
-        response = "Thank you. I’m sending your enquiry and preferred callback window to our property team."
+        response = "I’m submitting your callback request to the property team."
         requirements["sales_assistant"] = flow
         enquiry.requirements = requirements
         enquiry.category = "sales"
         enquiry.summary = _format_requirements_summary(requirements)
-        return SalesTurn(message=response, should_sync=True, should_handoff=True)
+        return SalesTurn(message=response, should_sync=True)
     else:
         intent = requirements.get("customer_intent")
         if intent in {"BUY", "RENT"} or (requirements.get("site_visit_requested") and not intent):
@@ -662,6 +726,13 @@ def advance_sales_conversation(
             }
             search_key = "|".join(str(filters[key] or "") for key in ("location", "transaction_type", "property_type", "bhk", "max_budget"))
             if flow.get("last_search_key") != search_key:
+                for key in (
+                    "interested_property_ids",
+                    "interested_property_refs",
+                    "selected_property_id",
+                    "selected_property_ref",
+                ):
+                    requirements.pop(key, None)
                 inventory = search_inventory(
                     db,
                     filters,
@@ -687,6 +758,16 @@ def advance_sales_conversation(
                     for item in properties
                     if item.get("property_ref")
                 ]
+                requirements["recommended_properties"] = [
+                    {
+                        "property_id": str(item.get("property_id") or item.get("id") or ""),
+                        "property_ref": str(item.get("property_ref") or ""),
+                        "name": str(item.get("name") or item.get("title") or ""),
+                    }
+                    for item in properties
+                    if (item.get("property_id") or item.get("id"))
+                    and item.get("property_ref")
+                ]
             else:
                 requirements["sales_assistant"] = flow
                 enquiry.requirements = requirements
@@ -704,27 +785,32 @@ def advance_sales_conversation(
             if crm_status in {"unavailable", "not_configured"}:
                 if sample_count:
                     response = (
-                        f"I found {sample_count} illustrative sample listing{'s' if sample_count != 1 else ''} "
-                        "that match your preferences. Current property listings are temporarily unavailable, "
-                        "so sample availability cannot be confirmed. Would you like me to connect you with a property consultant?"
+                        f"I found {sample_count} matching HAVEN demo listing{'s' if sample_count != 1 else ''} "
+                        f"in {requirements['location']}. They are illustrative, and live availability cannot "
+                        "be confirmed right now."
                     )
                 else:
-                    response = "I can't access current property listings right now. Would you like me to connect you with a property consultant?"
+                    response = "I can't access current property listings right now."
             elif live_count and sample_count:
                 response = (
-                    f"I found {live_count} current listing{'s' if live_count != 1 else ''} and "
-                    f"{sample_count} illustrative sample listing{'s' if sample_count != 1 else ''} matching your requirements. "
-                    "Sample listings are not current inventory. Would you like me to connect you with a property consultant?"
+                    f"Here are the properties available in {requirements['location']}. "
+                    f"I found {live_count} CRM listing{'s' if live_count != 1 else ''} and "
+                    f"{sample_count} HAVEN demo listing{'s' if sample_count != 1 else ''}; "
+                    "demo listings are illustrative."
                 )
             elif live_count:
-                response = f"I found {live_count} available listing{'s' if live_count != 1 else ''} matching your requirements. Would you like me to connect you with a property consultant?"
+                response = (
+                    f"Here are the properties available in {requirements['location']}. "
+                    f"I found {live_count} matching CRM listing{'s' if live_count != 1 else ''}."
+                )
             elif sample_count:
                 response = (
-                    f"I found {sample_count} illustrative sample listing{'s' if sample_count != 1 else ''} matching your preferences, "
-                    "but no current listing matches right now. Would you like me to connect you with a property consultant?"
+                    f"I found {sample_count} matching HAVEN demo listing{'s' if sample_count != 1 else ''} "
+                    f"in {requirements['location']}. They are illustrative, and no CRM listing matches right now."
                 )
             else:
-                response = f"I couldn't find a matching available property in {requirements['location']} right now. Would you like me to connect you with a property consultant?"
+                response = f"I couldn't find a matching available property in {requirements['location']} right now."
+            response += "\n\nCan I connect you with my colleague for your better understanding?"
         else:
             response = f"I can connect you with a property consultant about selling in {requirements['location']}. Would you like me to arrange a callback?"
         flow.update(status="active", step="consultant")

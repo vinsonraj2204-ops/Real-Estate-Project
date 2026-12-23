@@ -28,9 +28,7 @@ const BOOKING_ORGANIZATION_ID = import.meta.env.VITE_PUBLIC_ORGANIZATION_ID?.tri
 const CHATBOT_NAME = "HAVEN";
 const TELEGRAM_USERNAME = "@SHINECOREX_CRM_BOT";
 const TELEGRAM_LINK = "https://t.me/SHINECOREX_CRM_BOT";
-const initialMessages = [
-  { role: "assistant", content: "Hi! I am from RE Firm. How can I help you today?", properties: [] },
-];
+const initialMessages = [];
 const suggestions = [
   "Find properties in Chennai",
   "Show 2 BHK apartments",
@@ -110,7 +108,18 @@ function writeInventoryCache(snapshot) {
 function readChatState() {
   try {
     const saved = sessionStorage.getItem(CHAT_STATE_KEY);
-    return saved ? JSON.parse(saved) : null;
+    if (!saved) return null;
+    const state = JSON.parse(saved);
+    if (
+      !state?.conversationId
+      && Array.isArray(state.messages)
+      && state.messages.length === 1
+      && state.messages[0]?.role === "assistant"
+      && /^Hi! I(?:'m| am) from RE Firm\./i.test(state.messages[0].content || "")
+    ) {
+      return { ...state, messages: [] };
+    }
+    return state;
   } catch {
     return null;
   }
@@ -364,13 +373,14 @@ async function request(path, options = {}, adminKey = "") {
 
 function PropertyCard({ property, onViewDetails, onRequestVisit }) {
   const isPlot = /\b(?:plot|land)\b/i.test(property.property_type || "");
+  const isDemoListing = property.demo_data === true || property.source === "haven_demo";
   return (
     <article className="property-card">
       <div className="property-photo">
         {property.image_url
           ? <img src={property.image_url} alt={property.name} loading="lazy" />
           : <div className="property-image-placeholder"><Building2 size={28} /></div>}
-        <span className="crm-pill">{property.demo_data ? "HAVEN SAMPLE PROPERTY" : "AVAILABLE PROPERTY"}</span>
+        <span className="crm-pill">{isDemoListing ? "HAVEN DEMO LISTING" : "CRM LISTING"}</span>
         <button className="photo-open" aria-label="View listing"><ArrowUpRight size={17} /></button>
       </div>
       <div className="property-info">
@@ -1014,14 +1024,14 @@ function App() {
       const responseProperties = result.properties || [];
       const hasBookableProperties = responseProperties.length > 0;
       const bookingProperty = bookingIntent ? resolveBookingProperty(content, responseProperties) : null;
-      const selectionPrompt = options.startBooking !== false
+      const selectionPrompt = bookingIntent
         && hasBookableProperties
         && !/which property would you like to visit/i.test(result.message)
-        && (!bookingIntent || !bookingProperty)
+        && !bookingProperty
         ? "\n\nWhich property would you like to visit? Select a listing below to continue."
         : "";
       setMessages((old) => [...old, {
-        role: result.control === "human" ? "employee" : "assistant",
+        role: result.response_role || (result.control === "human" ? "employee" : "assistant"),
         content: `${result.message}${selectionPrompt}`,
         properties: responseProperties,
       }]);
@@ -1905,7 +1915,7 @@ function App() {
     inventoryCounts,
     demoListingsEnabled,
   );
-  const isFreshChat = !conversationId && messages.length === 1 && messages[0]?.role === "assistant" && !bookingFlow;
+  const isFreshChat = !conversationId && messages.length === 0 && !bookingFlow;
   const activeBookingStep = bookingFlow?.status === "collecting" ? bookingFlow.step : null;
   const bookingInputTypes = {
     name: "text",

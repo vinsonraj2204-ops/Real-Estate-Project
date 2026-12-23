@@ -2209,6 +2209,11 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
         conversation.customer_session_token_hash = hashlib.sha256(
             issued_session_token.encode("utf-8")
         ).hexdigest()
+    has_prior_messages = db.scalar(
+        select(ChatMessage.id)
+        .where(ChatMessage.conversation_id == conversation_id)
+        .limit(1)
+    ) is not None
     user_message = ChatMessage(
         conversation_id=conversation_id,
         role="user",
@@ -2259,6 +2264,33 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
             "control": "waiting",
             **({"customer_session_token": issued_session_token} if issued_session_token else {}),
         }
+    if not has_prior_messages and re.fullmatch(
+        r"\s*(?:hi|hello|hey|good (?:morning|afternoon|evening))(?:\s+there)?[!?., ]*",
+        payload.message,
+        re.IGNORECASE,
+    ):
+        answer = "Hi! I'm from RE Firm. How can I help you today?"
+        assistant_message = ChatMessage(
+            conversation_id=conversation_id,
+            role="model",
+            content=answer,
+            channel=conversation.channel or "live_chat",
+            created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        )
+        db.add(assistant_message)
+        conversation.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.flush()
+        queue_conversation_sync(db, conversation, enquiry, [assistant_message])
+        db.commit()
+        return {
+            "conversation_id": conversation_id,
+            "message": answer,
+            "properties": [],
+            "demo_data": False,
+            "control": "ai",
+            "response_role": "assistant",
+            **({"customer_session_token": issued_session_token} if issued_session_token else {}),
+        }
     if conversation.crm_linked:
         _import_employee_history(db, conversation_id)
     sales_turn = advance_sales_conversation(
@@ -2301,7 +2333,12 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
             else:
                 requirements = dict(enquiry.requirements or {})
                 flow = dict(requirements.get("sales_assistant") or {})
-                flow.update(status="complete", step="complete", crm_sync_status="saved")
+                callback_requested = bool(requirements.get("callback_requested"))
+                flow.update(
+                    status="complete",
+                    step="after_callback" if callback_requested else "complete",
+                    crm_sync_status="saved",
+                )
                 requirements["sales_assistant"] = flow
                 enquiry.requirements = requirements
                 enquiry.lead_status = "New"
@@ -2316,6 +2353,11 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                         f"property team. Your preferred callback time is {callback_date} at "
                         f"{callback_time} ({callback_timezone}); the team will review and confirm "
                         "availability. Is there anything else I can help with?"
+                    )
+                elif callback_requested:
+                    sales_turn.message = (
+                        "Good to know, sir! My colleague will connect with you at your preferred time. "
+                        "Have a good day! Would you like to know anything else, sir?"
                     )
                 else:
                     sales_turn.message = (
@@ -2342,6 +2384,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
             "demo_data": bool(sales_turn.properties) and all(
                 item.get("demo_data") is True for item in sales_turn.properties
             ),
+            "response_role": "assistant",
             "control": (
                 "human" if reply_control.get("mode") == "human"
                 else "waiting" if reply_control.get("waiting_for_employee")
