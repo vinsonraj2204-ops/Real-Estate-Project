@@ -13,6 +13,7 @@ import {
 import {
   createChatMessageId,
   createCustomerSessionToken,
+  formatChatTime,
   isMissingConversationError,
   mergeChatMessages,
   normalizeChatMessages,
@@ -692,9 +693,7 @@ function ChatBubble({
         {item.role === "assistant" && item.properties?.length > 0 && (
           <div className="demo-disclaimer">Sample listings are illustrative; available properties reflect current inventory. Availability can change.</div>
         )}
-        <time className="chat-message-time" dateTime={item.timestamp}>
-          {new Date(item.timestamp).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" })}
-        </time>
+        <time className="chat-message-time" dateTime={item.timestamp}>{formatChatTime(item.timestamp)}</time>
       </div>
       {ownMessage && <div className="assistant-avatar small"><Users size={15} /></div>}
     </div>
@@ -736,6 +735,7 @@ function App() {
   const [liveChatStatus, setLiveChatStatus] = useState(() => chatStateValue("liveChatStatus", null));
   const [customerChatError, setCustomerChatError] = useState("");
   const [crmRetry, setCrmRetry] = useState(false);
+  const [crmSyncStatus, setCrmSyncStatus] = useState(null);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [failedMessage, setFailedMessage] = useState(null);
@@ -1004,6 +1004,9 @@ function App() {
       if (restoredLiveChatStatus === "WAITING_FOR_EMPLOYEE") {
         setLiveChatStatus("waiting");
       }
+      const restoredCrmSyncStatus = result.requirements?.sales_assistant?.crm_sync_status || null;
+      setCrmSyncStatus(restoredCrmSyncStatus);
+      setCrmRetry(restoredCrmSyncStatus === "failed" || restoredCrmSyncStatus === "retry_required");
       setCustomerChatError("");
     }).catch((issue) => {
       if (active && issue.status !== 404) {
@@ -1014,6 +1017,44 @@ function App() {
       active = false;
     };
   }, [conversationId, setMessages]);
+
+  useEffect(() => {
+    if (section !== "chat" || !conversationId || crmSyncStatus !== "pending") return undefined;
+    let active = true;
+    let polling = false;
+    const pollCallbackStatus = async () => {
+      if (polling) return;
+      const token = sessionStorage.getItem(customerSessionKey(conversationId));
+      if (!token) return;
+      polling = true;
+      try {
+        const result = await request(`/api/chat/${encodeURIComponent(conversationId)}/history`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!active || result.conversation_id !== conversationId) return;
+        const status = result.requirements?.sales_assistant?.crm_sync_status;
+        if (status === "saved" || status === "failed") {
+          setCrmSyncStatus(status);
+          setCrmRetry(status === "failed");
+          setMessages((current) => mergeChatMessages(
+            current,
+            normalizeChatMessages(result.messages || []),
+          ));
+          setCustomerChatError("");
+        }
+      } catch {
+        if (active) setCustomerChatError("Callback status is temporarily unavailable.");
+      } finally {
+        polling = false;
+      }
+    };
+    pollCallbackStatus();
+    const interval = window.setInterval(pollCallbackStatus, 3000);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
+  }, [conversationId, crmSyncStatus, section]);
 
   useEffect(() => {
     if (!conversationId || !bookingFlow) return;
@@ -1291,6 +1332,7 @@ function App() {
       setCustomerContext(nextCustomerContext);
       result.customer_context = nextCustomerContext;
       setCrmRetry(result.crm_sync_status === "retry_required" || result.retry_available === true);
+      setCrmSyncStatus(result.crm_sync_status || null);
       setFailedMessage(null);
       if (result.customer_session_token) {
         sessionStorage.setItem(customerSessionKey(result.conversation_id), result.customer_session_token);
@@ -2262,6 +2304,7 @@ function App() {
     setCustomerSessionStatus(null);
     setCustomerChatError("");
     setCrmRetry(false);
+    setCrmSyncStatus(null);
     setFailedMessage(null);
     setError("");
     nearChatBottom.current = true;

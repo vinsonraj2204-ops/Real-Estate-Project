@@ -34,6 +34,7 @@ from .crm_integration import (
     CRMRequestError,
     cancel_crm_site_visit,
     check_crm_public_booking_availability,
+    crm_integration_configured,
     create_crm_public_booking,
     get_crm_booking_human_chat_status,
     get_crm_conversation_state,
@@ -2566,6 +2567,15 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
     if sales_turn is not None:
         crm_sync_status = None
         reply_control = control_state
+        callback_sync_pending = (
+            sales_turn.should_sync
+            and not sales_turn.should_handoff
+            and bool((enquiry.requirements or {}).get("callback_requested"))
+            and crm_integration_configured()
+        )
+        if callback_sync_pending:
+            sales_turn.should_sync = False
+            crm_sync_status = "pending"
         if sales_turn.should_sync:
             try:
                 if sales_turn.should_handoff:
@@ -2583,9 +2593,9 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                     reply_control = sync_crm_conversation_now(db, conversation_id)
             except CRMRequestError as error:
                 logger.warning(
-                    "HAVEN sales lead handover failed for conversation %s (status=%s).",
-                    conversation_id,
-                    error.status or "unavailable",
+                    "HAVEN CRM sync failed (status=%s reason=%s).",
+                    error.status if error.status is not None else "unavailable",
+                    error.reason_code,
                 )
                 requirements = dict(enquiry.requirements or {})
                 flow = dict(requirements.get("sales_assistant") or {})

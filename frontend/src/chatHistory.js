@@ -19,6 +19,14 @@ export function normalizeChatMessages(items) {
   });
 }
 
+export function formatChatTime(timestamp) {
+  return new Date(timestamp).toLocaleTimeString("en-IN", {
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone: "Asia/Kolkata",
+  });
+}
+
 function messageKey(message) {
   return message.external_id
     ? `external:${message.external_id}`

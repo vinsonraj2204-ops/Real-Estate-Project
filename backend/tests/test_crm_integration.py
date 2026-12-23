@@ -43,6 +43,19 @@ from backend.app.main import (
 from backend.app.models import ChatMessage, Conversation, Enquiry, IntegrationOutbox, Property
 from backend.app.seed import seed_properties
 
+TEST_CRM_TOKEN = "test-integration-token-that-is-at-least-thirty-two-characters"
+
+
+def test_crm_configuration_rejects_short_token_without_logging_it(monkeypatch, caplog):
+    short_token = "short-private-token"
+    monkeypatch.setenv("CRM_API_URL", "https://crm.example.com")
+    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", short_token)
+    monkeypatch.setattr(crm_integration, "_configuration_warning_logged", False)
+
+    assert crm_integration._configuration() is None
+    assert "shorter than 32 characters" in caplog.text
+    assert short_token not in caplog.text
+
 
 def test_telegram_visits_command_lists_upcoming_and_previous_crm_visits(monkeypatch, db):
     from backend.app import main
@@ -805,7 +818,7 @@ def test_employee_history_import_failure_returns_service_unavailable(monkeypatch
 
 def test_crm_inventory_search_uses_read_only_integration_credential(monkeypatch):
     monkeypatch.setenv("CRM_API_URL", "https://crm.example.com")
-    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", "test-token")
+    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", TEST_CRM_TOKEN)
     captured = {}
 
     def fake_request(path, method, token):
@@ -827,13 +840,13 @@ def test_crm_inventory_search_uses_read_only_integration_credential(monkeypatch)
 
     assert result["properties"][0]["property_id"] == "property-a"
     assert captured["method"] == "GET"
-    assert captured["token"] == "test-token"
+    assert captured["token"] == TEST_CRM_TOKEN
     assert "location=Saidapet%2C+Chennai" in captured["path"]
 
 
 def test_crm_inventory_can_include_unavailable_records_for_admin(monkeypatch):
     monkeypatch.setenv("CRM_API_URL", "https://crm.example.com")
-    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", "test-token")
+    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", TEST_CRM_TOKEN)
     captured = {}
 
     def fake_request(path, method, token):
@@ -847,12 +860,12 @@ def test_crm_inventory_can_include_unavailable_records_for_admin(monkeypatch):
     assert result["properties"] == []
     assert captured["path"].startswith("https://crm.example.com/api/integrations/real-estate/properties/all?")
     assert captured["method"] == "GET"
-    assert captured["token"] == "test-token"
+    assert captured["token"] == TEST_CRM_TOKEN
 
 
 def test_crm_inventory_search_fetches_all_pages(monkeypatch):
     monkeypatch.setenv("CRM_API_URL", "https://crm.example.com")
-    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", "test-token")
+    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", TEST_CRM_TOKEN)
     requested_pages = []
     requested_paths = []
 
@@ -1581,8 +1594,8 @@ def test_booking_draft_and_transcript_persist_idempotently_and_restore_from_hist
     assert customer_chat_history(conversation_id, f"Bearer {token}", db)["booking_draft"] is None
 
 
-@pytest.mark.parametrize("crm_available", [True, False])
-def test_callback_confirmation_depends_on_existing_crm_sync_result(monkeypatch, db, crm_available):
+@pytest.mark.parametrize("crm_configured", [True, False])
+def test_callback_submission_waits_for_background_crm_sync(monkeypatch, db, crm_configured):
     from backend.app import main
 
     conversation = db.get(Conversation, "integration-conversation")
@@ -1618,15 +1631,13 @@ def test_callback_confirmation_depends_on_existing_crm_sync_result(monkeypatch, 
         "get_crm_conversation_state",
         lambda *_args: {"mode": "ai", "version": 1, "waiting_for_employee": False},
     )
+    monkeypatch.setattr(main, "crm_integration_configured", lambda: crm_configured)
 
     def sync(_db, conversation_id):
         sync_calls.append(conversation_id)
-        callback = enquiry.requirements["callback_enquiry"]
-        assert callback["status"] == "SUBMITTING"
-        assert callback["request_id"] == callback["idempotency_key"]
-        if not crm_available:
-            raise crm_integration.CRMRequestError("CRM unavailable.")
-        return {"mode": "ai", "waiting_for_employee": False}
+        if crm_configured:
+            pytest.fail("Callback sync must run in the background.")
+        raise crm_integration.CRMRequestError("CRM unavailable.")
 
     def handoff(*_args):
         handoff_calls.append(True)
@@ -1643,33 +1654,15 @@ def test_callback_confirmation_depends_on_existing_crm_sync_result(monkeypatch, 
     )
     result = chat(payload, db)
 
-    assert sync_calls == [conversation.id]
     assert handoff_calls == []
-    if crm_available:
-        assert result["message"] == (
-            "Thanks, Josh! Your callback details have been saved. "
-            "The call is not scheduled yet; please wait for the property team to confirm "
-            "availability.\n\n"
-            "Have a great day! Is there anything else I can help you with?"
-        )
-        assert result["crm_sync_status"] == "saved"
-        assert result["control"] == "ai"
-        assert enquiry.requirements["sales_assistant"]["step"] == "after_callback"
-        assert enquiry.requirements["callback_enquiry"]["status"] == "RECORDED"
-        assert enquiry.requirements["callback_enquiry"]["customer"]["phone"] == "+919876543210"
-        assert enquiry.requirements["callback_enquiry"]["idempotency_key"]
-        assert enquiry.requirements["callback_enquiry"]["communication_type"] == "phone_call"
-        assert enquiry.requirements["callback_enquiry"]["request_status"] == "pending_callback"
-        retry = chat(payload, db)
-        assert retry["message"] == result["message"]
-        assert sync_calls == [conversation.id]
-        assert db.scalar(
-            select(func.count(ChatMessage.id)).where(
-                ChatMessage.conversation_id == conversation.id,
-                ChatMessage.external_id == "web:callback-submit-1:user",
-            )
-        ) == 1
+    if crm_configured:
+        assert sync_calls == []
+        assert result["message"] == "I’m submitting your callback request to the property team."
+        assert result["crm_sync_status"] == "pending"
+        assert enquiry.requirements["sales_assistant"]["crm_sync_status"] == "pending"
+        assert enquiry.requirements["callback_enquiry"]["status"] == "SUBMITTING"
     else:
+        assert sync_calls == [conversation.id]
         assert "has not confirmed receipt" in result["message"]
         assert "Your callback request has been shared" not in result["message"]
         assert result["crm_sync_status"] == "retry_required"
@@ -2366,7 +2359,7 @@ def test_telegram_mybookings_ambiguous_customer_match_requires_account_link(monk
 
 def test_configured_crm_property_search_fails_closed(monkeypatch):
     monkeypatch.setenv("CRM_API_URL", "https://crm.example.com")
-    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", "test-token")
+    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", TEST_CRM_TOKEN)
 
     def fail_request(*args, **kwargs):
         raise crm_integration.CRMRequestError("CRM returned HTTP 403.", status=403)
@@ -2378,7 +2371,7 @@ def test_configured_crm_property_search_fails_closed(monkeypatch):
 
 def test_crm_booking_uses_authenticated_conversation_integration_endpoint(monkeypatch):
     monkeypatch.setenv("CRM_API_URL", "https://crm.example.com")
-    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", "integration-token")
+    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", TEST_CRM_TOKEN)
     captured = {}
 
     def request(path, method, token, payload, **options):
@@ -2396,14 +2389,14 @@ def test_crm_booking_uses_authenticated_conversation_integration_endpoint(monkey
         "haven-conversation/site-visit-bookings"
     )
     assert captured["method"] == "POST"
-    assert captured["token"] == "integration-token"
+    assert captured["token"] == TEST_CRM_TOKEN
     assert captured["payload"] == payload
     assert captured["options"] == {"timeout": 20}
 
 
 def test_crm_booking_availability_uses_configured_public_endpoint(monkeypatch):
     monkeypatch.setenv("CRM_API_URL", "https://crm.example.com")
-    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", "integration-token")
+    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", TEST_CRM_TOKEN)
     captured = {}
 
     def request(path, method, token, payload=None, **options):
@@ -2426,7 +2419,7 @@ def test_crm_booking_availability_uses_configured_public_endpoint(monkeypatch):
         "startsAt": ["2026-04-05T04:30:00Z"],
     }
     assert captured["method"] == "GET"
-    assert captured["token"] == "integration-token"
+    assert captured["token"] == TEST_CRM_TOKEN
     assert captured["payload"] is None
     assert result == {"available": False, "alternatives": ["2026-04-05T05:30:00Z"]}
 
@@ -2453,7 +2446,7 @@ def test_chat_booking_availability_proxy_returns_unavailable_when_crm_fails(monk
 
 def test_telegram_site_visit_lookup_and_cancellation_use_scoped_crm_routes(monkeypatch):
     monkeypatch.setenv("CRM_API_URL", "https://crm.example.com")
-    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", "integration-token")
+    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", TEST_CRM_TOKEN)
     requests = []
 
     def request(path, method, token, payload=None, **options):
@@ -2469,15 +2462,15 @@ def test_telegram_site_visit_lookup_and_cancellation_use_scoped_crm_routes(monke
     )
 
     assert requests[0][0].endswith("/conversations/haven-conversation/site-visits")
-    assert requests[0][1:] == ("GET", "integration-token", None, {})
+    assert requests[0][1:] == ("GET", TEST_CRM_TOKEN, None, {})
     assert requests[1][0].endswith(
         "/conversations/haven-conversation/site-visits/7e41b0cf-9196-46be-8ed9-2f0880366b23"
     )
-    assert requests[1][1:4] == ("PATCH", "integration-token", {"status": "Cancelled"})
+    assert requests[1][1:4] == ("PATCH", TEST_CRM_TOKEN, {"status": "Cancelled"})
     assert result["reference"] == "SV-123"
 
 
-def test_crm_request_retains_safe_public_validation_message(monkeypatch):
+def test_crm_request_logs_status_and_safe_reason_without_request_data(monkeypatch, caplog):
     class FailedOpener:
         def open(self, request, timeout):
             raise urllib.error.HTTPError(
@@ -2489,13 +2482,26 @@ def test_crm_request_retains_safe_public_validation_message(monkeypatch):
             )
 
     monkeypatch.setattr(crm_integration.urllib.request, "build_opener", lambda *args: FailedOpener())
+    private_phone = "+919876543210"
+    private_email = "test.customer@example.com"
+    private_token = "test-private-integration-token"
 
     with pytest.raises(crm_integration.CRMRequestError) as error:
-        crm_integration._request("https://crm.example.com/api/public/bookings", "POST", "token", {})
+        crm_integration._request(
+            "https://crm.example.com/api/public/bookings",
+            "POST",
+            private_token,
+            {"phone": private_phone, "email": private_email},
+        )
 
     assert error.value.status == 400
     assert error.value.upstream_message == "That property already has a visit scheduled around this time."
     assert error.value.upstream_code == "SITE_VISIT_TIME_UNAVAILABLE"
+    assert "status=400" in caplog.text
+    assert "reason=SITE_VISIT_TIME_UNAVAILABLE" in caplog.text
+    assert private_phone not in caplog.text
+    assert private_email not in caplog.text
+    assert private_token not in caplog.text
 
 
 @pytest.mark.parametrize("email_status", ["Submitted", "Not configured", "Failed"])
@@ -3007,7 +3013,7 @@ def test_telegram_property_browse_merges_crm_and_haven_demo_inventory(monkeypatc
 
 def test_outbox_retries_transient_crm_failure(db, monkeypatch):
     monkeypatch.setenv("CRM_API_URL", "https://crm.example.com")
-    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", "test-token")
+    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", TEST_CRM_TOKEN)
     conversation = db.get(Conversation, "integration-conversation")
     enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == conversation.id))
     message = db.scalar(select(ChatMessage).where(ChatMessage.conversation_id == conversation.id))
@@ -3033,6 +3039,148 @@ def test_outbox_retries_transient_crm_failure(db, monkeypatch):
     assert record.attempts == 1
     assert record.last_error == "CRM returned HTTP 503."
     assert record.available_at > datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def test_outbox_callback_success_is_idempotent_and_records_receipt(db, monkeypatch):
+    conversation = db.get(Conversation, "integration-conversation")
+    enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == conversation.id))
+    enquiry.customer_name = "Test Customer"
+    enquiry.phone = "+919876543210"
+    enquiry.email = "test.customer@example.com"
+    enquiry.requirements = {
+        "callback_requested": True,
+        "callback_status": "SUBMITTING",
+        "callback_workflow": {
+            "request_id": "callback-request-1",
+            "status": "SUBMITTING",
+            "communication_type": "phone_call",
+        },
+        "callback_enquiry": {
+            "request_id": "callback-request-1",
+            "status": "SUBMITTING",
+            "idempotency_key": "callback-request-1",
+            "communication_type": "phone_call",
+            "request_status": "pending_callback",
+        },
+        "callback_requests": [{
+            "request_id": "callback-request-1",
+            "status": "SUBMITTING",
+        }],
+        "sales_assistant": {
+            "status": "active",
+            "step": "complete",
+            "crm_sync_status": "pending",
+        },
+    }
+    db.commit()
+    message = db.scalar(select(ChatMessage).where(ChatMessage.conversation_id == conversation.id))
+    record = IntegrationOutbox(
+        conversation_id=conversation.id,
+        payload=crm_integration.build_sync_payload(conversation, enquiry, [message]),
+        status="pending",
+        attempts=0,
+        available_at=datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+    db.add(record)
+    db.commit()
+    db.refresh(record)
+    monkeypatch.setattr(
+        crm_integration,
+        "_configuration",
+        lambda: ("https://crm.example.com", TEST_CRM_TOKEN),
+    )
+    requested = []
+
+    def succeed(path, method, token, payload, **options):
+        requested.append((path, method, token, payload, options))
+        return {"control": {"mode": "ai", "version": 1, "waiting_for_employee": False}}
+
+    monkeypatch.setattr(crm_integration, "_request", succeed)
+
+    crm_integration._send_outbox_record(db, record.id)
+    db.refresh(record)
+    db.refresh(enquiry)
+
+    assert record.status == "sent"
+    assert requested[0][4]["timeout"] == crm_integration.OUTBOX_REQUEST_TIMEOUT_SECONDS
+    assert enquiry.requirements["callback_workflow"]["status"] == "RECORDED"
+    assert enquiry.requirements["callback_enquiry"]["status"] == "RECORDED"
+    assert enquiry.requirements["sales_assistant"]["crm_sync_status"] == "saved"
+    receipt_id = "haven:callback:callback-request-1:received"
+    assert db.scalar(select(func.count(ChatMessage.id)).where(
+        ChatMessage.external_id == receipt_id,
+    )) == 1
+    receipt_outbox = db.scalar(
+        select(IntegrationOutbox)
+        .where(IntegrationOutbox.id != record.id)
+        .order_by(IntegrationOutbox.id.desc())
+    )
+    assert receipt_outbox.payload["messages"][0]["id"] == receipt_id
+    assert receipt_outbox.payload["enquiry"]["requirements"]["callback_workflow"]["status"] == "RECORDED"
+
+    crm_integration._send_outbox_record(db, record.id)
+    assert len(requested) == 1
+    assert db.scalar(select(func.count(ChatMessage.id)).where(
+        ChatMessage.external_id == receipt_id,
+    )) == 1
+
+
+def test_outbox_callback_failure_logs_safe_reason_and_enables_retry(db, monkeypatch, caplog):
+    conversation = db.get(Conversation, "integration-conversation")
+    enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == conversation.id))
+    private_phone = "+919876543210"
+    private_email = "test.customer@example.com"
+    secret_token = "test-integration-token-that-is-at-least-thirty-two-characters"
+    enquiry.customer_name = "Test Customer"
+    enquiry.phone = private_phone
+    enquiry.email = private_email
+    enquiry.requirements = {
+        "callback_requested": True,
+        "callback_workflow": {"request_id": "callback-request-2", "status": "SUBMITTING"},
+        "callback_enquiry": {"request_id": "callback-request-2", "status": "SUBMITTING"},
+        "sales_assistant": {"status": "active", "step": "complete", "crm_sync_status": "pending"},
+    }
+    db.commit()
+    message = db.scalar(select(ChatMessage).where(ChatMessage.conversation_id == conversation.id))
+    record = IntegrationOutbox(
+        conversation_id=conversation.id,
+        payload=crm_integration.build_sync_payload(conversation, enquiry, [message]),
+        status="pending",
+        attempts=0,
+        available_at=datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+    db.add(record)
+    db.commit()
+    db.refresh(record)
+    monkeypatch.setattr(
+        crm_integration,
+        "_configuration",
+        lambda: ("https://crm.example.com", secret_token),
+    )
+    monkeypatch.setattr(
+        crm_integration,
+        "_request",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            crm_integration.CRMRequestError(
+                "CRM returned HTTP 401.",
+                status=401,
+                reason_code="unauthorized",
+            )
+        ),
+    )
+
+    crm_integration._send_outbox_record(db, record.id)
+    db.refresh(record)
+    db.refresh(enquiry)
+
+    assert record.status == "failed"
+    assert enquiry.requirements["callback_workflow"]["status"] == "RETRY_REQUIRED"
+    assert enquiry.requirements["sales_assistant"]["crm_sync_status"] == "failed"
+    assert "status=401" in caplog.text
+    assert "reason=unauthorized" in caplog.text
+    assert private_phone not in caplog.text
+    assert private_email not in caplog.text
+    assert secret_token not in caplog.text
 
 
 def test_customer_chat_poll_uses_authenticated_conversation_history(monkeypatch, db):
@@ -3104,7 +3252,7 @@ def test_customer_message_proxy_rejects_missing_or_malformed_bearer_token(monkey
 
 def test_linked_conversation_fails_closed_when_crm_control_is_unavailable(db, monkeypatch):
     monkeypatch.setenv("CRM_API_URL", "https://crm.example.com")
-    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", "test-token")
+    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", TEST_CRM_TOKEN)
     conversation = db.get(Conversation, "integration-conversation")
     conversation.crm_linked = True
     conversation.ai_control_mode = "ai"

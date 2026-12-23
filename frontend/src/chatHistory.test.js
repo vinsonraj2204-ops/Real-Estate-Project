@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isMissingConversationError, mergeChatMessages } from "./chatHistory.js";
+import { formatChatTime, isMissingConversationError, mergeChatMessages } from "./chatHistory.js";
+
+test("chat message timestamps always use Asia/Kolkata", () => {
+  assert.equal(formatChatTime("2026-12-23T12:26:00.000Z"), "5:56 pm");
+});
 
 test("history merge preserves a long chronological transcript and property cards", () => {
   const localMessages = [];

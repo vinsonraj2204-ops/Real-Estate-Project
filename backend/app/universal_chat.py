@@ -330,7 +330,7 @@ def advance_universal_chat(
             requirements["universal_chat"] = flow
             enquiry.requirements = requirements
             return SalesTurn(
-                message="I'm sharing your callback request with our property team.",
+                message="I’m submitting your callback request to the property team.",
                 should_sync=True,
             )
 
@@ -703,7 +703,7 @@ def advance_universal_chat(
         requirements["universal_chat"] = flow
         enquiry.requirements = requirements
         return SalesTurn(
-            message="I'm sharing your callback request with our property team.",
+            message="I’m submitting your callback request to the property team.",
             should_sync=True,
         )
 

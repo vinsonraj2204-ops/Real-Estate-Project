@@ -18,6 +18,7 @@ from .models import ChatMessage, Conversation, Enquiry, IntegrationOutbox
 logger = logging.getLogger(__name__)
 POLL_INTERVAL_SECONDS = 2
 REQUEST_TIMEOUT_SECONDS = 3
+OUTBOX_REQUEST_TIMEOUT_SECONDS = 20
 MAX_ATTEMPTS = 8
 CUSTOMER_SESSION_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 _configuration_warning_logged = False
@@ -36,12 +37,16 @@ class CRMRequestError(Exception):
         retry_after: str | None = None,
         upstream_message: str | None = None,
         upstream_code: str | None = None,
+        reason_code: str | None = None,
     ):
         super().__init__(message)
         self.status = status
         self.retry_after = retry_after
         self.upstream_message = upstream_message
         self.upstream_code = upstream_code
+        self.reason_code = reason_code or upstream_code or (
+            "http_error" if status is not None else "unavailable"
+        )
 
 
 def _configuration() -> tuple[str, str] | None:
@@ -53,6 +58,11 @@ def _configuration() -> tuple[str, str] | None:
     if not base_url or not token:
         if not _configuration_warning_logged:
             logger.error("CRM integration is disabled because its URL or credential is missing.")
+            _configuration_warning_logged = True
+        return None
+    if len(token) < 32:
+        if not _configuration_warning_logged:
+            logger.error("CRM integration is disabled because its credential is shorter than 32 characters.")
             _configuration_warning_logged = True
         return None
     parsed = urllib.parse.urlsplit(base_url)
@@ -72,6 +82,10 @@ def _configuration() -> tuple[str, str] | None:
             _configuration_warning_logged = True
         return None
     return base_url, token
+
+
+def crm_integration_configured() -> bool:
+    return _configuration() is not None
 
 
 def _iso_utc(value: datetime | None) -> str | None:
@@ -169,14 +183,24 @@ def _request(
         },
     )
     is_property_inventory_request = "/api/integrations/real-estate/properties" in path
+    is_conversation_sync_request = (
+        method == "PUT"
+        and "/api/integrations/real-estate/conversations/" in path
+    )
     try:
         opener = urllib.request.build_opener(_NoRedirect())
         with opener.open(request, timeout=timeout) as response:
             if is_property_inventory_request:
                 logger.info("CRM property inventory API response status=%s", response.status)
+            if is_conversation_sync_request:
+                logger.info("CRM conversation sync response status=%s", response.status)
             data = json.loads(response.read().decode("utf-8"))
             if not isinstance(data, dict) or not data.get("success") or not isinstance(data.get("data"), dict):
-                raise CRMRequestError("CRM returned an unsuccessful response.", response.status)
+                raise CRMRequestError(
+                    "CRM returned an unsuccessful response.",
+                    response.status,
+                    reason_code="unsuccessful_response",
+                )
             return data["data"]
     except urllib.error.HTTPError as error:
         if is_property_inventory_request:
@@ -195,12 +219,20 @@ def _request(
                     upstream_code = code_candidate
             except (UnicodeDecodeError, json.JSONDecodeError):
                 pass
+        reason_code = upstream_code or "http_error"
+        logger.warning(
+            "CRM request failed method=%s status=%s reason=%s.",
+            method,
+            error.code,
+            reason_code,
+        )
         raise CRMRequestError(
             f"CRM returned HTTP {error.code}.",
             error.code,
             error.headers.get("Retry-After") if error.headers else None,
             upstream_message,
             upstream_code,
+            reason_code=reason_code,
         ) from error
     except (
         urllib.error.URLError,
@@ -209,7 +241,24 @@ def _request(
         json.JSONDecodeError,
         KeyError,
     ) as error:
-        raise CRMRequestError("CRM could not be reached or returned an invalid response.") from error
+        if isinstance(error, (UnicodeDecodeError, json.JSONDecodeError, KeyError)):
+            reason_code = "invalid_response"
+        elif isinstance(error, TimeoutError) or (
+            isinstance(error, urllib.error.URLError)
+            and isinstance(error.reason, TimeoutError)
+        ):
+            reason_code = "timeout"
+        else:
+            reason_code = "network_error"
+        logger.warning(
+            "CRM request failed method=%s status=unavailable reason=%s.",
+            method,
+            reason_code,
+        )
+        raise CRMRequestError(
+            "CRM could not be reached or returned an invalid response.",
+            reason_code=reason_code,
+        ) from error
 
 
 def _conversation_endpoint(base_url: str, conversation_id: str, suffix: str = "") -> str:
@@ -388,6 +437,89 @@ def sync_crm_conversation_now(db: Session, conversation_id: str) -> dict:
     conversation.crm_linked = True
     db.commit()
     return control
+
+
+def _callback_request_id(payload: dict) -> str | None:
+    enquiry = payload.get("enquiry")
+    requirements = enquiry.get("requirements") if isinstance(enquiry, dict) else None
+    if not isinstance(requirements, dict):
+        return None
+    for key in ("callback_workflow", "callback_enquiry"):
+        callback = requirements.get(key)
+        request_id = callback.get("request_id") if isinstance(callback, dict) else None
+        if isinstance(request_id, str) and request_id:
+            return request_id
+    return None
+
+
+def _update_callback_delivery_state(
+    db: Session,
+    record: IntegrationOutbox,
+    delivered: bool,
+) -> None:
+    request_id = _callback_request_id(record.payload)
+    if not request_id:
+        return
+    enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == record.conversation_id))
+    conversation = db.get(Conversation, record.conversation_id)
+    if enquiry is None or conversation is None:
+        return
+
+    requirements = dict(enquiry.requirements or {})
+    workflow = dict(requirements.get("callback_workflow") or {})
+    callback = dict(requirements.get("callback_enquiry") or {})
+    current_request_id = workflow.get("request_id") or callback.get("request_id")
+    if current_request_id != request_id:
+        return
+    sales_flow = dict(requirements.get("sales_assistant") or {})
+    if sales_flow.get("crm_sync_status") == "saved" or workflow.get("status") == "RECORDED":
+        return
+
+    status = "RECORDED" if delivered else "RETRY_REQUIRED"
+    workflow.update(status=status)
+    callback.update(status=status)
+    requirements["callback_workflow"] = workflow
+    requirements["callback_enquiry"] = callback
+    requirements["callback_status"] = status
+    requests = requirements.get("callback_requests")
+    if isinstance(requests, list):
+        requirements["callback_requests"] = [
+            {**item, "status": status}
+            if isinstance(item, dict) and item.get("request_id") == request_id
+            else item
+            for item in requests
+        ]
+    sales_flow.update(
+        status="complete" if delivered else "active",
+        step="after_callback" if delivered else "crm_retry",
+        crm_sync_status="saved" if delivered else "failed",
+    )
+    requirements["sales_assistant"] = sales_flow
+    enquiry.requirements = requirements
+    enquiry.lead_status = "New"
+    db.flush()
+
+    if not delivered:
+        return
+    receipt_external_id = f"haven:callback:{request_id}:received"
+    if db.scalar(select(ChatMessage.id).where(ChatMessage.external_id == receipt_external_id)):
+        return
+    customer_name = (enquiry.customer_name or "").strip()
+    greeting = f"Thanks, {customer_name}! " if customer_name else "Thanks! "
+    receipt = ChatMessage(
+        conversation_id=record.conversation_id,
+        role="model",
+        content=(
+            f"{greeting}Your callback request has been received by the property team. "
+            "The call is not scheduled yet; please wait for the team to confirm availability."
+        ),
+        external_id=receipt_external_id,
+        channel=conversation.channel or "live_chat",
+        created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+    db.add(receipt)
+    db.flush()
+    queue_conversation_sync(db, conversation, enquiry, [receipt])
 
 
 def create_crm_public_booking(payload: dict, conversation_id: str) -> dict:
@@ -672,6 +804,7 @@ def _send_outbox_record(db: Session, record_id: int) -> None:
             "PUT",
             token,
             record.payload,
+            timeout=OUTBOX_REQUEST_TIMEOUT_SECONDS,
         )
         control = result_data.get("control")
         if (
@@ -689,6 +822,7 @@ def _send_outbox_record(db: Session, record_id: int) -> None:
         record.status = "sent"
         record.claimed_at = None
         record.last_error = None
+        _update_callback_delivery_state(db, record, delivered=True)
         db.commit()
     except CRMRequestError as error:
         retryable = error.status is None or error.status in (408, 429) or error.status >= 500
@@ -706,11 +840,14 @@ def _send_outbox_record(db: Session, record_id: int) -> None:
             record.status = "failed"
         record.claimed_at = None
         record.last_error = str(error)[:240]
+        if record.status == "failed":
+            _update_callback_delivery_state(db, record, delivered=False)
         db.commit()
         logger.warning(
-            "CRM sync %s for conversation %s (attempt %s/%s).",
+            "CRM sync %s status=%s reason=%s attempt=%s/%s.",
             "will retry" if record.status == "pending" else "failed",
-            record.conversation_id,
+            error.status if error.status is not None else "unavailable",
+            error.reason_code,
             record.attempts,
             MAX_ATTEMPTS,
         )
