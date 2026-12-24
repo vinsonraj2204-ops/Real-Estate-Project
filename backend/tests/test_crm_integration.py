@@ -1797,7 +1797,7 @@ def test_channel_ingress_is_authenticated_and_idempotent(monkeypatch, db):
     )
 
     assert result["control"] == "ai"
-    assert result["message"] == "Here are a few options."
+    assert result["message"] == "May I know your name, please?"
     assert duplicate["duplicate"] is True
     conversation = db.get(Conversation, result["conversation_id"])
     assert conversation.channel == "telegram"
@@ -1830,7 +1830,8 @@ def test_telegram_name_message_gets_ai_reply_without_account_link(monkeypatch, d
     )
 
     assert result["control"] == "ai"
-    assert result["message"].startswith(f"Nice to meet you, {name}.")
+    assert result["message"].startswith(f"Nice to meet you, {name}!")
+    assert "buy, sell" in result["message"]
     assert db.query(ChatMessage).filter_by(
         conversation_id=result["conversation_id"],
         role="user",
@@ -2109,10 +2110,50 @@ def test_telegram_start_help_and_property_commands_return_responses_without_inve
     properties = _handle_telegram_flow(db, conversation, enquiry, "/properties")
     property_prompt = _handle_telegram_flow(db, conversation, enquiry, "/property")
 
-    assert start and "May I know your name?" in start[0]
+    assert start and "May I know your name, please?" in start[0]
     assert help_reply and "/properties" in help_reply[0]
     assert properties and "zero available listings" in properties[0]
     assert property_prompt and "property ID or code" in property_prompt[0]
+
+
+def test_telegram_ingress_only_accepts_start_as_a_command(monkeypatch, db):
+    monkeypatch.setattr("backend.app.main._integration_access", lambda _authorization: None)
+    monkeypatch.setattr("backend.app.main.queue_conversation_sync", lambda *_args: 1)
+    monkeypatch.setattr(
+        "backend.app.main.get_crm_conversation_state",
+        lambda *_args: {"mode": "ai", "version": 1, "waiting_for_employee": False},
+    )
+
+    start = inbound_channel_message(
+        "telegram",
+        ChannelInboundRequest(
+            external_id="telegram-start-greeting",
+            external_update_id="update-start-greeting",
+            message_id="start-greeting",
+            message="/start",
+        ),
+        "Bearer test-token",
+        db,
+    )
+    assert start["message"] == (
+        "Hi! Welcome to HAVEN. How can I help you today?\n\n"
+        "May I know your name, please?"
+    )
+
+    result = inbound_channel_message(
+        "telegram",
+        ChannelInboundRequest(
+            external_id="telegram-plain-text-only",
+            external_update_id="update-help-command",
+            message_id="help-command",
+            message="/help",
+        ),
+        "Bearer test-token",
+        db,
+    )
+
+    assert result["message"] == "Please send your request as a normal message."
+    assert result["control"] == "ai"
 
 
 def test_telegram_commands_and_site_visit_flow_use_live_crm(monkeypatch, db):

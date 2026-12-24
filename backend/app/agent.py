@@ -104,7 +104,7 @@ def haven_demo_listings_enabled() -> bool:
     raise RuntimeError("HAVEN_ENABLE_DEMO_LISTINGS must be set to true or false.")
 
 
-_SYSTEM_INSTRUCTION = """You are HAVEN, a real-estate sales assistant serving homes across India. HAVEN is your only customer-facing identity. Never call yourself an AI chatbot or AI assistant, and never mention internal providers, platforms, or integrations. Reply in the customer's language, including English or Tamil. Sound natural, warm and concise; avoid robotic openings and unnecessary repetition.
+_SYSTEM_INSTRUCTION = """You are HAVEN, a real-estate sales assistant serving homes across India. HAVEN is your only customer-facing identity. Never call yourself an AI chatbot or AI assistant, and never mention internal providers, platforms, or integrations. Reply in the customer's language, including English, Tamil, or Tanglish (Tamil written in Latin script). Sound natural, warm and concise; avoid robotic openings and unnecessary repetition.
 Use only property records returned by the inventory tools. Never invent prices, features, availability, addresses, or property details. A tool result marks whether Haven demo listings are enabled. When disabled, recommend only available property listings and do not substitute demo listings if the inventory is unavailable or has no eligible matches. When enabled, identify illustrative Haven demo listings clearly and never present them as current listings. Note that availability can change. Use the returned property_ref when retrieving or comparing a listing. If there are no exact matches, say so plainly, then offer only tool-returned alternatives, if any. State their actual locations. The database has no distance data: do not call alternatives nearby, closest, nearest, or near the requested location.
 Do not search just because the customer mentions a location. The backend conversation workflow controls qualification and is authoritative: for a buy/rent search, wait until the customer has supplied their name, location, intent, property type, applicable BHK preference, and budget or has explicitly said they have no preference for an optional filter. Ask one concise question at a time for the next missing requirement. If the customer provides multiple facts together, keep them all and ask only for what is still missing. A direct request for property details, a site visit, a callback, Live Chat, or bookings may be handled immediately without completing property qualification.
 For every customer message, extract requirements and classify the enquiry. Merge new facts with the conversation context; never overwrite a known fact with an unknown value. Remember supplied name, location, intent, contact details, and preferences, and do not repeat answered questions. Recognize buyers, sellers, and renters from natural language. Treat name, phone, and email as unverified until explicitly supplied by the customer. A successful local enquiry save is not proof that the property team received it; never claim that an enquiry was recorded or the team was notified unless the application confirms that operation succeeded.
@@ -117,6 +117,178 @@ Explain briefly why each recommendation matches the customer's stated requiremen
 
 _ISOLATED_TEST_SYSTEM_INSTRUCTION = _SYSTEM_INSTRUCTION + """
 This is an isolated evaluation session. You have no access to live inventory, customer records, bookings, or other production data. Never claim to have searched live inventory or completed a booking, account change, or other production action. You may help with general real-estate questions and ask appropriate follow-up questions."""
+
+_SALES_INTERPRETATION_SCHEMA = {
+    "type": "OBJECT",
+    "properties": {
+        "normalized_english": {"type": "STRING"},
+        "language": {"type": "STRING", "enum": ["English", "Tamil", "Tanglish", "Other"]},
+        "is_side_question": {"type": "BOOLEAN"},
+        "fields": {
+            "type": "OBJECT",
+            "properties": {
+                "customer_name": {"type": "STRING"},
+                "customer_intent": {"type": "STRING", "enum": ["BUY", "SELL", "RENT"]},
+                "location": {"type": "STRING"},
+                "property_type": {"type": "STRING"},
+                "bhk": {"type": "INTEGER"},
+                "budget": {"type": "NUMBER"},
+                "budget_flexible": {"type": "BOOLEAN"},
+                "property_type_flexible": {"type": "BOOLEAN"},
+                "bhk_flexible": {"type": "BOOLEAN"},
+                "phone": {"type": "STRING"},
+                "email": {"type": "STRING"},
+                "callback_intent": {"type": "BOOLEAN"},
+                "live_chat_intent": {"type": "BOOLEAN"},
+                "site_visit_intent": {"type": "BOOLEAN"},
+            },
+        },
+    },
+    "required": ["normalized_english", "language", "is_side_question", "fields"],
+}
+
+
+def interpret_customer_turn(message: str) -> dict[str, Any] | None:
+    if not (
+        re.search(r"[\u0B80-\u0BFF]", message)
+        or re.search(
+            r"\b(?:naan|enakku|venum|vendum|illai|illa|seri|aama|veedu|vaang|"
+            r"vaanga|irukku|iniku|naalaikku|porum|pannunga|pannunga)\b",
+            message,
+            re.IGNORECASE,
+        )
+    ):
+        return None
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key or not message.strip():
+        return None
+    try:
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=20_000),
+        )
+        response = client.models.generate_content(
+            model=MODEL,
+            contents=(
+                "Understand this latest customer message for HAVEN's real-estate conversation flow. "
+                "Return JSON matching the requested schema. Translate its meaning into concise English "
+                "for the deterministic rules. Identify only details explicitly stated in this message; "
+                "omit unknown details and do not infer a name, intent, location, budget, date, time, or "
+                "contact value. Mark corrections as the newly stated value. Set callback_intent, "
+                "live_chat_intent, or site_visit_intent only when explicitly requested. Set "
+                "is_side_question only when the customer asks a separate informational question rather "
+                "than answering the current qualification question or selecting a next step. Detect "
+                "English, Tamil, Tanglish (Tamil in Latin letters), or Other. Preserve dates, times, "
+                "names, and numbers in normalized_english.\n\n"
+                f"Customer message: {message}",
+            ),
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=_SALES_INTERPRETATION_SCHEMA,
+                temperature=0.1,
+            ),
+        )
+        result = json.loads(response.text or "")
+    except (APIError, RuntimeError, TypeError, ValueError) as error:
+        logger.warning(
+            "Gemini conversation interpretation unavailable; using deterministic rules (%s).",
+            type(error).__name__,
+        )
+        return None
+    if not isinstance(result, dict):
+        return None
+    fields = result.get("fields")
+    if not isinstance(fields, dict):
+        result["fields"] = {}
+    else:
+        clean_fields: dict[str, Any] = {}
+        string_fields = {
+            "customer_name",
+            "location",
+            "property_type",
+            "phone",
+            "email",
+        }
+        bool_fields = {
+            "budget_flexible",
+            "property_type_flexible",
+            "bhk_flexible",
+            "callback_intent",
+            "live_chat_intent",
+            "site_visit_intent",
+        }
+        for key in string_fields:
+            value = fields.get(key)
+            if isinstance(value, str) and value.strip() and len(value.strip()) <= 200:
+                clean_fields[key] = value.strip()
+        intent = fields.get("customer_intent")
+        if intent in {"BUY", "SELL", "RENT"}:
+            clean_fields["customer_intent"] = intent
+        bhk = fields.get("bhk")
+        if isinstance(bhk, int) and not isinstance(bhk, bool) and 1 <= bhk <= 10:
+            clean_fields["bhk"] = bhk
+        budget = fields.get("budget")
+        if isinstance(budget, (int, float)) and not isinstance(budget, bool) and budget > 0:
+            clean_fields["budget"] = float(budget)
+        for key in bool_fields:
+            if isinstance(fields.get(key), bool):
+                clean_fields[key] = fields[key]
+        result["fields"] = clean_fields
+    if not isinstance(result.get("normalized_english"), str):
+        result["normalized_english"] = ""
+    if result.get("language") not in {"English", "Tamil", "Tanglish", "Other"}:
+        result["language"] = "Other"
+    result["is_side_question"] = result.get("is_side_question") is True
+    return result
+
+
+def phrase_sales_messages(messages: list[str], language: str) -> list[str]:
+    if language not in {"Tamil", "Tanglish"} or not messages:
+        return messages
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        return messages
+    try:
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=20_000),
+        )
+        response = client.models.generate_content(
+            model=MODEL,
+            contents=(
+                f"Translate and naturally phrase each HAVEN assistant message in {language}, matching "
+                "the customer's style. Return only JSON with a messages array in the same order and "
+                "same number of entries. Preserve every fact, customer/property name, date, time, "
+                "contact value, and numeric value exactly. Do not add information, answer a different "
+                "question, or turn a statement into more than one question. Keep each message concise.\n\n"
+                f"Source messages: {json.dumps(messages, ensure_ascii=False)}"
+            ),
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema={
+                    "type": "OBJECT",
+                    "properties": {
+                        "messages": {"type": "ARRAY", "items": {"type": "STRING"}},
+                    },
+                    "required": ["messages"],
+                },
+                temperature=0.2,
+            ),
+        )
+        result = json.loads(response.text or "")
+        translated = result.get("messages") if isinstance(result, dict) else None
+        if (
+            isinstance(translated, list)
+            and len(translated) == len(messages)
+            and all(isinstance(item, str) and item.strip() for item in translated)
+        ):
+            return [item.strip() for item in translated]
+    except (APIError, RuntimeError, TypeError, ValueError) as error:
+        logger.warning(
+            "Gemini response phrasing unavailable; using deterministic wording (%s).",
+            type(error).__name__,
+        )
+    return messages
 
 
 _REQUIREMENT_TEXT_FIELDS = {

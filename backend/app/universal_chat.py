@@ -6,7 +6,12 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.orm import Session
 
-from .agent import haven_demo_listings_enabled, search_inventory
+from .agent import (
+    haven_demo_listings_enabled,
+    interpret_customer_turn,
+    phrase_sales_messages,
+    search_inventory,
+)
 from .models import Enquiry
 from .sales_flow import (
     SalesTurn,
@@ -56,8 +61,18 @@ def _text(text: str) -> str:
 
 
 def _plain_name(text: str) -> str | None:
-    if _is_greeting(text):
+    if (
+        _is_greeting(text)
+        or _is_phone_call(text)
+        or _is_live_chat(text)
+        or _is_site_visit(text)
+        or _is_human_request(text)
+        or _is_yes(text)
+        or _is_no(text)
+    ):
         return None
+
+
     name = _extract_name(text, True)
     if name:
         return name
@@ -464,7 +479,7 @@ def _is_yes(text: str) -> bool:
     return bool(re.fullmatch(r"\s*(?:yes|yeah|yep|sure|please|yes please)\b[.! ]*", text, re.IGNORECASE))
 
 
-def advance_universal_chat(
+def _advance_universal_chat_rules(
     db: Session,
     enquiry: Enquiry,
     message: str,
@@ -651,8 +666,8 @@ def advance_universal_chat(
     if preferences.get("budget_flexible"):
         requirements.pop("budget", None)
 
-    name = _extract_name(text, state == COLLECT_NAME)
-    if name is None and state == COLLECT_NAME:
+    name = _plain_name(text) if state in {GREETING, COLLECT_NAME} else _extract_name(text, False)
+    if name is None and state in {GREETING, COLLECT_NAME}:
         name = _plain_name(text)
     if name:
         requirements["customer_name"] = name
@@ -790,7 +805,7 @@ def advance_universal_chat(
         )
 
     if state == COLLECT_NAME:
-        name = _extract_name(text, True) or _plain_name(text)
+        name = _plain_name(text)
         if name:
             requirements["customer_name"] = name
             enquiry.customer_name = name
@@ -1036,3 +1051,86 @@ def advance_universal_chat(
         )
 
     return None
+
+
+def advance_universal_chat(
+    db: Session,
+    enquiry: Enquiry,
+    text: str,
+    timezone_name: str,
+    *,
+    now: datetime | None = None,
+    selected_property_ref: str | None = None,
+) -> SalesTurn | None:
+    interpretation = interpret_customer_turn(text)
+    rules_text = text
+    language = "English"
+    if interpretation:
+        language = interpretation.get("language", "English")
+        normalized = interpretation.get("normalized_english")
+        if isinstance(normalized, str) and normalized.strip():
+            rules_text = normalized.strip()
+        facts = interpretation.get("fields") or {}
+        requirements = dict(enquiry.requirements or {})
+        fact_fields = {
+            "customer_name",
+            "customer_intent",
+            "location",
+            "property_type",
+            "bhk",
+            "budget",
+            "budget_flexible",
+            "property_type_flexible",
+            "bhk_flexible",
+        }
+        for key in fact_fields:
+            if key in facts:
+                requirements[key] = facts[key]
+        if facts.get("customer_name"):
+            enquiry.customer_name = facts["customer_name"]
+        if facts.get("phone") and _valid_callback_phone(facts["phone"]):
+            requirements["phone"] = facts["phone"]
+            enquiry.phone = facts["phone"]
+        if facts.get("email") and _valid_callback_email(facts["email"]):
+            requirements["email"] = facts["email"]
+            enquiry.email = facts["email"]
+        if facts.get("callback_intent") is True and not rules_text.strip():
+            rules_text = "phone call"
+        elif facts.get("live_chat_intent") is True and not rules_text.strip():
+            rules_text = "live chat"
+        elif facts.get("site_visit_intent") is True and not rules_text.strip():
+            rules_text = "site visit"
+        enquiry.requirements = requirements
+        if interpretation.get("is_side_question") and not any(
+            key in facts
+            for key in (
+                "customer_name",
+                "customer_intent",
+                "location",
+                "property_type",
+                "bhk",
+                "budget",
+                "callback_intent",
+                "live_chat_intent",
+                "site_visit_intent",
+            )
+        ):
+            return None
+
+    turn = _advance_universal_chat_rules(
+        db,
+        enquiry,
+        rules_text,
+        timezone_name,
+        now=now,
+        selected_property_ref=selected_property_ref,
+    )
+    if turn and language in {"Tamil", "Tanglish"}:
+        message_slots = [turn.message]
+        if turn.followup_message:
+            message_slots.append(turn.followup_message)
+        phrased = phrase_sales_messages(message_slots, language)
+        turn.message = phrased[0]
+        if turn.followup_message:
+            turn.followup_message = phrased[1]
+    return turn

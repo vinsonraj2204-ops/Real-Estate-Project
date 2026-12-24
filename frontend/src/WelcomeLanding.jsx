@@ -68,11 +68,7 @@ export default function WelcomeLanding({
     <main className="welcome-page">
       <header className="welcome-header">
         <a className="welcome-brand" href="/" aria-label="HAVEN home" onClick={closeMenu}>
-          <span className="welcome-brand-mark"><Home size={19} strokeWidth={2.2} /></span>
-          <span className="welcome-brand-copy">
-            <strong>HAVEN</strong>
-            <small>PROPERTY, THOUGHTFULLY FOUND</small>
-          </span>
+          <img src="/assets/haven-logo.png" alt="HAVEN — Your Real Estate Assistant" />
         </a>
         <button
           className="welcome-menu-toggle"

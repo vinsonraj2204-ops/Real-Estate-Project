@@ -28,6 +28,14 @@
   text-decoration: none;
 }
 
+.welcome-brand img {
+  display: block;
+  height: auto;
+  max-height: 72px;
+  object-fit: contain;
+  width: min(250px, 42vw);
+}
+
 .welcome-brand-mark {
   align-items: center;
   background: var(--welcome-navy);
@@ -103,6 +111,11 @@
   color: var(--welcome-ink);
   display: none;
   padding: 8px;
+}
+
+.welcome-brand img {
+  max-height: 58px;
+  width: min(210px, 62vw);
 }
 
 .welcome-hero {

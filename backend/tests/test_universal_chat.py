@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 from backend.app.database import Base
 from backend.app.models import Conversation, Enquiry
-from backend.app import agent, universal_chat
+from backend.app import agent, main, universal_chat
 from backend.app.seed import seed_properties
 
 
@@ -296,6 +296,209 @@ def test_yes_after_colleague_question_asks_communication_choice():
     assert eq.requirements["universal_chat"]["state"] == universal_chat.SELECT_COMMUNICATION
 
 
+def test_tanglish_turn_uses_gemini_interpretation_and_phrases_the_next_prompt(monkeypatch):
+    db = make_db()
+    eq = enquiry(db)
+    monkeypatch.setattr(
+        universal_chat,
+        "interpret_customer_turn",
+        lambda _text: {
+            "normalized_english": "I want to buy a flat in Porur",
+            "language": "Tanglish",
+            "is_side_question": False,
+            "fields": {
+                "customer_intent": "BUY",
+                "location": "Porur",
+                "property_type": "Apartment",
+            },
+        },
+    )
+    monkeypatch.setattr(
+        universal_chat,
+        "phrase_sales_messages",
+        lambda messages, language: [
+            f"Tanglish:{language}:{message}" for message in messages
+        ],
+    )
+
+    turn = universal_chat.advance_universal_chat(
+        db, eq, "Porur la flat vaanganum", "Asia/Kolkata",
+    )
+
+    assert turn.message.startswith("Tanglish:Tanglish:")
+    assert eq.requirements["location"] == "Porur"
+    assert eq.requirements["customer_intent"] == "BUY"
+    assert eq.requirements["property_type"] == "Apartment"
+
+
+def test_side_question_does_not_advance_the_qualification_state(monkeypatch):
+    db = make_db()
+    eq = enquiry(db)
+    eq.requirements = {"universal_chat": {"state": universal_chat.COLLECT_NAME}}
+    monkeypatch.setattr(
+        universal_chat,
+        "interpret_customer_turn",
+        lambda _text: {
+            "normalized_english": "What is the maintenance cost?",
+            "language": "English",
+            "is_side_question": True,
+            "fields": {},
+        },
+    )
+
+    turn = universal_chat.advance_universal_chat(
+        db, eq, "maintenance evlo?", "Asia/Kolkata",
+    )
+
+    assert turn is None
+    assert eq.requirements["universal_chat"]["state"] == universal_chat.COLLECT_NAME
+
+
+def test_telegram_phone_callback_syncs_once_and_leaves_pending_assignment(monkeypatch):
+    db = make_db()
+    eq = enquiry(db)
+    conversation = db.query(Conversation).filter_by(id=eq.conversation_id).one()
+    eq.customer_name = "Bachan"
+    eq.requirements = {
+        "customer_name": "Bachan",
+        "location": "Porur",
+        "customer_intent": "BUY",
+        "property_type": "Apartment",
+    }
+    sync_calls = []
+    monkeypatch.setattr(
+        main,
+        "sync_crm_conversation_now",
+        lambda *_args: sync_calls.append(True) or {"mode": "ai"},
+    )
+
+    assert main._advance_telegram_sales_turn(
+        db, conversation, eq, "Phone call",
+    )[0] == "When would be a convenient date and time for our colleague to call you?"
+    main._advance_telegram_sales_turn(db, conversation, eq, "December 30, 2099, 10 AM")
+    main._advance_telegram_sales_turn(db, conversation, eq, "+91 98765 43210")
+    final = main._advance_telegram_sales_turn(db, conversation, eq, "bachan@example.com")
+
+    assert "awaiting employee assignment" in final[0]
+    assert sync_calls == [True]
+    request_id = eq.requirements["callback_enquiry"]["request_id"]
+    retry = main._advance_telegram_sales_turn(db, conversation, eq, "bachan@example.com")
+    assert sync_calls == [True]
+    assert eq.requirements["callback_enquiry"]["request_id"] == request_id
+    assert "callback_requests" not in eq.requirements or len(eq.requirements["callback_requests"]) == 1
+
+
+def test_telegram_live_chat_handoff_enters_waiting_state(monkeypatch):
+    db = make_db()
+    eq = enquiry(db)
+    conversation = db.query(Conversation).filter_by(id=eq.conversation_id).one()
+    eq.customer_name = "Bachan"
+    eq.requirements = {
+        "customer_name": "Bachan",
+        "location": "Porur",
+        "customer_intent": "BUY",
+    }
+    handoffs = []
+    monkeypatch.setattr(
+        main,
+        "request_crm_conversation_handoff",
+        lambda *_args: handoffs.append(True) or {"waiting_for_employee": True},
+    )
+
+    response = main._advance_telegram_sales_turn(
+        db, conversation, eq, "Live chat",
+    )
+
+    assert response[4] == "waiting"
+    assert "Please wait" in response[0]
+    assert handoffs == [True]
+
+
+def test_telegram_plain_text_booking_check_keeps_identity_verification(monkeypatch):
+    db = make_db()
+    eq = enquiry(db)
+    conversation = db.query(Conversation).filter_by(id=eq.conversation_id).one()
+    lookup_calls = []
+    monkeypatch.setattr(
+        main,
+        "list_crm_site_visits",
+        lambda *_args: lookup_calls.append(True) or [{
+            "id": "visit-1",
+            "reference": "SV-123",
+            "customer_name": "Bachan",
+            "phone": "+919876543210",
+            "property_name": "Porur Heights",
+            "starts_at": "2099-12-30T04:30:00+00:00",
+            "timezone": "Asia/Kolkata",
+            "status": "Pending Assignment",
+        }],
+    )
+
+    first = main._handle_telegram_flow(
+        db, conversation, eq, "Check my booking status",
+    )
+    assert "registered full name" in first[0]
+    assert lookup_calls == []
+
+    main._handle_telegram_flow(db, conversation, eq, "Bachan")
+    verified = main._handle_telegram_flow(db, conversation, eq, "3210")
+    assert "SV-123" in verified[0]
+    assert "Pending Assignment" in verified[0]
+    assert lookup_calls == [True]
+
+
+def test_telegram_plain_text_site_visit_uses_existing_booking_confirmation(monkeypatch):
+    db = make_db()
+    eq = enquiry(db)
+    conversation = db.query(Conversation).filter_by(id=eq.conversation_id).one()
+    eq.email = "bachan@example.com"
+    property_item = {
+        "property_id": "property-1",
+        "property_code": "POR-001",
+        "name": "Porur Heights",
+        "location": "Porur",
+        "city": "Chennai",
+        "price": 8_500_000,
+        "property_type": "Apartment",
+        "source": "crm",
+        "availability": "Available",
+    }
+    monkeypatch.setattr(
+        main,
+        "_telegram_inventory",
+        lambda *_args: ([property_item], None),
+    )
+    monkeypatch.setattr(
+        main,
+        "search_crm_properties",
+        lambda *_args: {"properties": [property_item]},
+    )
+    submitted = []
+    monkeypatch.setattr(
+        main,
+        "create_chat_site_visit_booking",
+        lambda payload, _db: submitted.append(payload) or {"message": "Site visit request received."},
+    )
+
+    started = main._handle_telegram_flow(
+        db, conversation, eq, "Book a site visit",
+    )
+    assert "Choose a property" in started[0]
+    main._handle_telegram_flow(db, conversation, eq, "1")
+    main._handle_telegram_flow(db, conversation, eq, "Bachan")
+    main._handle_telegram_flow(db, conversation, eq, "+91 98765 43210")
+    main._handle_telegram_flow(db, conversation, eq, "30 December 2099")
+    main._handle_telegram_flow(db, conversation, eq, "11:30 AM")
+    main._handle_telegram_flow(db, conversation, eq, "skip")
+    confirmation = main._handle_telegram_flow(db, conversation, eq, "yes")
+
+    assert confirmation[0] == "Site visit request received."
+    assert len(submitted) == 1
+    assert submitted[0].customer_email == "bachan@example.com"
+    assert submitted[0].timezone == "Asia/Kolkata"
+    assert submitted[0].starts_at.endswith("+05:30")
+
+
 def test_callback_draft_reuses_details_given_together_and_rejects_bad_contacts():
     db = make_db()
     eq = enquiry(db)
@@ -541,6 +744,7 @@ def test_dynamic_name_intent_location_order_and_isolated_inventory_filters(monke
         eq = enquiry(db)
         greeting = universal_chat.advance_universal_chat(db, eq, "Hi", "Asia/Kolkata")
         assert greeting.message == "Hi! Welcome to HAVEN. How can I help you today?"
+        assert greeting.followup_message == "May I know your name, please?"
 
         name_turn = universal_chat.advance_universal_chat(
             db, eq, customer_name, "Asia/Kolkata",

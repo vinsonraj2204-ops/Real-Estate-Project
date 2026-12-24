@@ -48,25 +48,25 @@ const suggestions = [
 ];
 const chatWelcomeSuggestions = [
   {
-    title: "Buy a Property",
+    title: "Buy",
     description: "Find a home that fits your plans.",
     prompt: "I'm looking to buy a property",
     icon: Home,
   },
   {
-    title: "Rent a Property",
+    title: "Rent",
     description: "Explore rentals for your next chapter.",
     prompt: "I'm looking to rent a property",
     icon: Building2,
   },
   {
-    title: "Explore Locations",
+    title: "Locations",
     description: "Discover places to put down roots.",
     prompt: "Help me explore locations",
     icon: MapPin,
   },
   {
-    title: "Schedule a Site Visit",
+    title: "Site visit",
     description: "Arrange a visit to a property.",
     prompt: "I'd like to schedule a site visit",
     icon: CalendarDays,
@@ -569,7 +569,7 @@ function ChatBubble({
     : null;
   return (
     <div className={`chat-row ${ownMessage ? "chat-row-own" : aiMessage ? "chat-row-ai" : "chat-row-customer"}`}>
-      {!ownMessage && <div className="assistant-avatar small">{aiMessage ? <Sparkles size={15} /> : <Users size={15} />}</div>}
+      {!ownMessage && <div className="assistant-avatar small">{aiMessage ? <img src="/assets/haven-mark.png" alt="" /> : <Users size={15} />}</div>}
       <div className={`chat-bubble ${ownMessage ? "employee-bubble" : aiMessage ? "ai-bubble" : "customer-bubble"} ${item.bookingConfirmation ? "chat-bubble-booking-confirmation" : ""} ${item.properties?.length ? "chat-bubble-with-properties" : ""}`}>
         {aiMessage && <span className="chat-ai-label">{CHATBOT_NAME}</span>}
         {ownMessage && item.sender_name && <span className="chat-employee-label">{item.sender_name}</span>}
@@ -625,6 +625,7 @@ function ChatBubble({
         )}
         {item.bookingConfirmation && (
           <div className="booking-confirmation-card">
+            <img className="booking-confirmation-logo" src="/assets/haven-logo.png" alt="HAVEN Real Estate" />
             <strong>Site visit request received</strong>
             <span>{item.bookingConfirmation.property}</span>
             <span>Reference: {item.bookingConfirmation.reference}</span>
@@ -2348,11 +2349,10 @@ function App() {
   }
 
   return (
-    <div className="app-shell" data-theme="light">
+    <div className={`app-shell${section === "chat" ? " app-shell-chat" : ""}`} data-theme="light">
       <aside className={`sidebar ${mobileNav ? "sidebar-open" : ""}`}>
         <div className="brand">
-          <div className="brand-mark"><Home size={19} strokeWidth={2.2} /></div>
-          <div><div className="brand-name">HAVEN</div><div className="brand-caption">PROPERTY, THOUGHTFULLY FOUND</div></div>
+          <img className="brand-logo" src="/assets/haven-logo.png" alt="HAVEN — Your Real Estate Assistant" />
           <button className="mobile-close" onClick={() => setMobileNav(false)} aria-label="Close menu"><X size={18} /></button>
         </div>
         <div className="workspace-label">WORKSPACE</div>
@@ -2394,32 +2394,21 @@ function App() {
           {error && <div className="error-banner"><CircleHelp size={16} />{error}<button onClick={() => setError("")}><X size={14} /></button></div>}
           {section === "chat" && (
             <section className="assistant-page">
-              <div className={`chat-heading ${isFreshChat ? "chat-heading-empty" : ""}`}>
-                <div>
-                  <div className="eyebrow"><span className="eyebrow-dot" /> YOUR INDIA-WIDE PROPERTY CONCIERGE</div>
-                  <h1>Find your place.<br /><span>Start with a conversation.</span></h1>
-                  <p>Tell me what matters most — I’ll search current property listings for you.</p>
-                </div>
-                <div className="assistant-status"><div className="assistant-avatar"><Sparkles size={20} /></div><div><strong>{CHATBOT_NAME}</strong><span><i /> Here to help</span></div></div>
-              </div>
               <div className="chat-workspace">
                 <div className="conversation-panel">
                   <div className="conversation-meta">
-                    <span><span className="live-dot" /> HAVEN</span>
+                    <span><img className="conversation-brand-mark" src="/assets/haven-mark.png" alt="" /> HAVEN</span>
                     <span>{listingsPresentation.conversation}</span>
                     <button className="new-chat-button" type="button" onClick={startNewChat}>
                       <Plus size={14} /> New chat
                     </button>
                   </div>
                   <div className="messages-viewport">
-                    <div className="messages-area" ref={messagesArea} onScroll={handleMessagesScroll}>
+                    <div className={`messages-area${isFreshChat ? " messages-area-empty" : ""}`} ref={messagesArea} onScroll={handleMessagesScroll}>
                       {isFreshChat ? (
                         <div className="chat-welcome">
-                          <div className="chat-welcome-mark"><Sparkles size={27} /></div>
-                          <div className="chat-welcome-kicker">HAVEN · YOUR PROPERTY CONCIERGE</div>
-                          <p className="chat-welcome-greeting">{CHAT_WELCOME_MESSAGE}</p>
+                          <img className="chat-welcome-logo" src="/assets/haven-logo.png" alt="HAVEN — Your Real Estate Assistant" />
                           <h2>Let&apos;s find your perfect home.</h2>
-                          <p>Tell HAVEN what you&apos;re looking for. Discover properties, explore locations and find a home that matches your lifestyle and budget.</p>
                           <div className="chat-welcome-prompts">
                             {chatWelcomeSuggestions.map(({ title, description, prompt, icon: SuggestionIcon }) => (
                               <button type="button" key={title} onClick={() => sendMessage(prompt)} aria-label={`${title}: ${description}`}>
@@ -2454,7 +2443,7 @@ function App() {
                           key={item.id}
                         />
                       ))}
-                      {sending && <div className="chat-row chat-row-ai" role="status" aria-label="HAVEN is responding"><div className="assistant-avatar small"><Sparkles size={15} /></div><div className="typing-bubble"><span /><span /><span /></div></div>}
+                      {sending && <div className="chat-row chat-row-ai" role="status" aria-label="HAVEN is responding"><div className="assistant-avatar small"><img src="/assets/haven-mark.png" alt="" /></div><div className="typing-bubble"><span /><span /><span /></div></div>}
                     </div>
                     <button
                       type="button"
@@ -2512,7 +2501,6 @@ function App() {
               </div>
               <div className={`chat-support-cards${isFreshChat ? "" : " chat-support-cards-active"}`}>
                   <TelegramConnectionCard compact />
-                  <div className="concierge-note"><div className="concierge-icon"><Sparkles size={15} /></div><div><strong>A better search, together.</strong><p>Share your budget, ideal location, and what you need in a home. HAVEN will take it from there.</p></div></div>
               </div>
             </section>
           )}
@@ -2764,7 +2752,7 @@ function EmptyState({ title, copy }) {
 }
 
 function LoadingState() {
-  return <div className="loading-state"><LoaderCircle className="spin" size={22} /> Loading workspace data…</div>;
+  return <div className="loading-state"><img src="/assets/haven-logo.png" alt="HAVEN — Your Real Estate Assistant" /><span><LoaderCircle className="spin" size={18} /> Loading workspace data…</span></div>;
 }
 
 export default App;

@@ -592,7 +592,7 @@ def _telegram_verified_lead_details(
             "expires_at": _telegram_expiry_timestamp(),
         })
         db.commit()
-        return ("Verification succeeded, but CRM site-visit details are temporarily unavailable. Send /leads to retry.", False)
+        return ("Verification succeeded, but CRM site-visit details are temporarily unavailable. Ask me to retry.", False)
 
     lines = [
         f"Customer Name: {lead.customer_name}",
@@ -749,7 +749,7 @@ def _handle_telegram_lead_lookup(
         db.commit()
         return _telegram_verified_lead_details(db, enquiry, lead.id)
     if step == "verified":
-        return ("Verification succeeded, but CRM details are temporarily unavailable. Send /leads to retry.", False)
+        return ("Verification succeeded, but CRM details are temporarily unavailable. Ask me to retry.", False)
     _set_telegram_lead_lookup(enquiry, None)
     db.commit()
     return None
@@ -1152,8 +1152,14 @@ def _telegram_booking_list(
         return ("You have no upcoming site visits in the CRM.", False)
     lines = [heading]
     buttons = []
+    options = []
     for visit in selected_visits[:10]:
         reference = visit.get("reference") or "Not provided by CRM"
+        options.append({
+            "id": str(visit.get("id") or ""),
+            "reference": str(reference),
+            "property_name": visit.get("property_name") or "your property",
+        })
         property_location = ", ".join(
             part for part in (
                 visit.get("property_address"),
@@ -1200,9 +1206,11 @@ def _telegram_booking_list(
                 "text": f"{action} {str(button_reference)[:30]}",
                 "callback_data": f"{callback}:{visit['id']}",
             }])
+    if flow_type in {"cancel_booking", "reschedule_visit"}:
+        lines.extend(["", "Reply with a Booking ID to choose a visit."])
     _set_telegram_flow(
         enquiry,
-        {"type": flow_type, "step": "select"} if buttons else None,
+        {"type": flow_type, "step": "select", "options": options} if buttons else None,
     )
     db.commit()
     reply_markup = {"inline_keyboard": buttons} if buttons else None
@@ -1301,7 +1309,10 @@ def _handle_telegram_flow(
     message: str,
 ) -> tuple[str, bool] | tuple[str, bool, dict[str, Any] | None] | None:
     text = message.strip()
-    command = text.split(maxsplit=1)[0].split("@", 1)[0].casefold() if text.startswith("/") else ""
+    raw_command = text.split(maxsplit=1)[0].split("@", 1)[0].casefold() if text.startswith("/") else ""
+    command = raw_command
+    if raw_command and raw_command != "/start":
+        text = re.sub(r"^/[A-Za-z0-9_]+(?:@[A-Za-z0-9_]{5,32})?\s*", "", text).strip()
     requirements = dict(enquiry.requirements or {})
     flow = requirements.get("telegram_flow")
     callback = text.removeprefix("__telegram_callback__:") if text.startswith("__telegram_callback__:") else ""
@@ -1324,7 +1335,7 @@ def _handle_telegram_flow(
     }
     if command and command not in known_customer_commands | known_employee_commands:
         return (
-            "That Telegram command is not supported. Send /help to see available customer and employee commands.",
+            "Please send your request as a normal message.",
             False,
         )
     if command == "/help":
@@ -1381,7 +1392,7 @@ def _handle_telegram_flow(
     if command == "/location":
         location = text.split(maxsplit=1)[1].strip() if len(text.split(maxsplit=1)) > 1 else ""
         if not location:
-            return ("Send /location followed by the area you prefer, for example /location Porur.", False)
+            return ("Which area do you prefer? For example, Porur.", False)
         requirements = dict(enquiry.requirements or {})
         requirements["location"] = location[:200]
         enquiry.requirements = requirements
@@ -1390,11 +1401,11 @@ def _handle_telegram_flow(
     if command == "/budget":
         budget_text = text.split(maxsplit=1)[1].strip() if len(text.split(maxsplit=1)) > 1 else ""
         if not budget_text:
-            return ("Send /budget followed by an amount, for example /budget 2 crore.", False)
+            return ("What maximum budget would you like to set?", False)
         normalized = budget_text.casefold().replace(",", "").replace("₹", "").replace("rs.", "")
         match = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(crore|cr|crores|lakh|lakhs)?", normalized)
         if match is None:
-            return ("Please provide a valid budget, for example /budget 2 crore or /budget 200 lakhs.", False)
+            return ("Please provide a budget such as 2 crore or 200 lakhs.", False)
         amount = float(match.group(1))
         unit = match.group(2) or ""
         if unit.startswith("c"):
@@ -1453,7 +1464,7 @@ def _handle_telegram_flow(
         if not query:
             _set_telegram_flow(enquiry, {"type": "property_search"})
             db.commit()
-            return ("Send /property followed by a property ID or code for details, or a location and filters to search.", False)
+            return ("Send a property ID or code for details, or tell me a location and filters to search.", False)
         if len(query.split()) == 1:
             property_item, error = _telegram_find_property(query)
             if error:
@@ -1469,7 +1480,7 @@ def _handle_telegram_flow(
         if error and not properties:
             return (f"{error} Please try again later.", False)
         if not properties:
-            return ("No live CRM property matched that ID, code, or search criteria. Send /properties to browse available listings.", False)
+            return ("No live CRM property matched that ID, code, or search criteria. Tell me an area to browse available listings.", False)
         _telegram_save_property_flow(db, enquiry, properties)
         return (
             _telegram_property_list(properties),
@@ -1502,12 +1513,17 @@ def _handle_telegram_flow(
             _telegram_property_keyboard(properties),
             _telegram_property_images(properties),
         )
-    if command in {"/mybookings", "/bookings"}:
+    if not command and re.search(
+        r"\b(?:check|show|view|look up)\b.{0,30}\b(?:my )?(?:booking|site visit)\b|"
+        r"\b(?:booking|site visit)\s+(?:status|details)\b",
+        text,
+        re.IGNORECASE,
+    ):
         if _telegram_booking_verification_attempts(enquiry) >= 3:
             _set_telegram_flow(enquiry, None)
             db.commit()
             return (
-                "Too many booking verification attempts. Please wait 15 minutes or securely link your CRM account using /link.",
+                "Too many booking verification attempts. Please wait 15 minutes before trying again.",
                 False,
             )
         _set_telegram_flow(enquiry, {
@@ -1516,7 +1532,7 @@ def _handle_telegram_flow(
             "expires_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(),
         })
         db.commit()
-        return ("Please enter your registered full name.", False)
+        return ("Please enter your registered full name to verify your booking.", False)
     if not command and isinstance(flow, dict) and flow.get("type") == "my_bookings_verification":
         try:
             expires_at = datetime.fromisoformat(str(flow.get("expires_at", "")))
@@ -1527,7 +1543,7 @@ def _handle_telegram_flow(
         if expires_at <= datetime.now(timezone.utc):
             _set_telegram_flow(enquiry, None)
             db.commit()
-            return ("Booking verification expired. Send /mybookings to try again.", False)
+            return ("Booking verification expired. Ask me to check your booking again.", False)
 
         if flow.get("step") == "name":
             normalized_name = _telegram_verification_name(text)
@@ -1565,21 +1581,21 @@ def _handle_telegram_flow(
                 _set_telegram_flow(enquiry, None)
                 db.commit()
                 return (
-                    "We could not verify those details. For your privacy, contact our team or link your CRM account using /link.",
+                    "We could not verify those details. For your privacy, please contact our team.",
                     False,
                 )
             flow.update({"step": "name"})
             flow.pop("customer_name", None)
             _set_telegram_flow(enquiry, flow)
             db.commit()
-            return ("Those details did not match the same customer record. Please enter your registered full name again.", False)
+            return (            "Those details did not match the same customer record. Please enter your registered full name again.", False)
 
         matching_keys = {_telegram_customer_record_key(visit) for visit in matches}
         if len(matching_keys) != 1:
             _set_telegram_flow(enquiry, None)
             db.commit()
             return (
-                "More than one CRM account matches those details. Please securely link your CRM account using /link before viewing bookings.",
+                "More than one CRM account matches those details. Please contact our property team before viewing bookings.",
                 False,
             )
         customer_key = next(iter(matching_keys))
@@ -1658,10 +1674,8 @@ def _handle_telegram_flow(
             _set_telegram_flow(enquiry, None)
             db.commit()
         return (
-            "Hi! Welcome to HAVEN Real Estate.\n\n"
-            "I'm your real estate assistant.\n\n"
-            "I can help you explore properties, check your bookings, schedule site visits and connect with our sales team.\n\n"
-            "May I know your name?",
+            "Hi! Welcome to HAVEN. How can I help you today?\n\n"
+            "May I know your name, please?",
             False,
         )
     if command in {"/human", "/agent"} or re.search(
@@ -1713,7 +1727,7 @@ def _handle_telegram_flow(
         try:
             offset = int(callback.removeprefix("propertypage:"))
         except ValueError:
-            return ("That property page is invalid. Send /properties to restart.", False)
+            return ("That property page is invalid. Ask me to show the properties again.", False)
         options = flow.get("options", []) if isinstance(flow, dict) else []
         if (
             not isinstance(flow, dict)
@@ -1722,7 +1736,7 @@ def _handle_telegram_flow(
             or offset % 5 != 0
             or offset >= len(options)
         ):
-            return ("That property page expired. Send /properties to restart.", False)
+            return ("That property page expired. Ask me to show the properties again.", False)
         flow["page"] = offset
         _set_telegram_flow(enquiry, flow)
         db.commit()
@@ -1739,7 +1753,7 @@ def _handle_telegram_flow(
         if error:
             return (f"{error} Please try again later.", False)
         if property_item is None:
-            return ("That live CRM property is no longer available. Send /properties to refresh the listings.", False)
+            return ("That live CRM property is no longer available. Ask me to refresh the listings.", False)
         return (
             _telegram_property_detail_text(property_item),
             False,
@@ -1791,7 +1805,7 @@ def _handle_telegram_flow(
                     "source": selected_property.get("source") or "crm",
                 }
         if not selected:
-            return ("That property is no longer available. Send /properties to choose another.", False)
+            return ("That property is no longer available. Tell me which available property you'd like instead.", False)
         _set_telegram_flow(enquiry, {
             "type": "booking",
             "step": "name",
@@ -1816,7 +1830,7 @@ def _handle_telegram_flow(
             None,
         )
         if selected_visit is None:
-            return ("That upcoming site visit could not be found. Send /mybookings to refresh your list.", False)
+            return ("That upcoming site visit could not be found. Ask me to check your bookings again.", False)
         _set_telegram_flow(enquiry, {"type": "cancel_booking", "step": "confirm", "booking_id": visit_id})
         db.commit()
         reference = selected_visit.get("reference") or visit_id
@@ -1842,7 +1856,7 @@ def _handle_telegram_flow(
             None,
         )
         if selected_visit is None:
-            return ("That upcoming site visit could not be found. Send /mybookings to refresh your list.", False)
+            return ("That upcoming site visit could not be found. Ask me to check your bookings again.", False)
         _set_telegram_flow(enquiry, {
             "type": "reschedule_visit",
             "step": "date",
@@ -1859,7 +1873,7 @@ def _handle_telegram_flow(
             or flow.get("step") != "confirm"
             or flow.get("booking_id") != visit_id
         ):
-            return ("This rescheduling request expired. Send /reschedule to try again.", False)
+            return ("This rescheduling request expired. Ask me to reschedule the visit again.", False)
         starts_at = datetime.combine(
             date.fromisoformat(flow["visit_date"]),
             time.fromisoformat(flow["visit_time"]),
@@ -1894,7 +1908,7 @@ def _handle_telegram_flow(
     if callback.startswith("confirmcancel:"):
         visit_id = callback.removeprefix("confirmcancel:").strip()
         if not isinstance(flow, dict) or flow.get("type") != "cancel_booking" or flow.get("booking_id") != visit_id:
-            return ("This cancellation request expired. Send /cancel to select a booking again.", False)
+            return ("This cancellation request expired. Ask me to cancel a booking again.", False)
         try:
             result = cancel_crm_site_visit(conversation.id, visit_id)
         except CRMRequestError as error:
@@ -1909,13 +1923,69 @@ def _handle_telegram_flow(
         return ("Your site visit remains booked.", False)
 
     if isinstance(flow, dict) and flow.get("type") == "cancel_booking":
-        if text.casefold() in {"no", "stop", "keep"}:
+        flow = dict(flow)
+        if flow.get("step") == "select":
+            options = flow.get("options") or []
+            selected = next((
+                item for item in options
+                if text.casefold() in {
+                    str(item.get("id") or "").casefold(),
+                    str(item.get("reference") or "").casefold(),
+                }
+            ), None)
+            if selected is None and text.isdigit() and 1 <= int(text) <= len(options):
+                selected = options[int(text) - 1]
+            if selected is None:
+                return ("Reply with one of the Booking IDs listed above.", False)
+            flow.update(
+                step="confirm",
+                booking_id=selected["id"],
+                property_name=selected.get("property_name") or "your property",
+            )
+            _set_telegram_flow(enquiry, flow)
+            db.commit()
+            return (
+                f"Cancel site visit {selected['reference']} for {flow['property_name']}? "
+                "Reply yes to cancel or no to keep it.",
+                False,
+            )
+        if text.casefold() in {"no", "stop", "keep", "keep booking"}:
             _set_telegram_flow(enquiry, None)
             db.commit()
             return ("Your site visit remains booked.", False)
-        return ("Use the buttons to confirm or stop the cancellation.", False)
+        if text.casefold() not in {"yes", "y", "confirm", "cancel"}:
+            return ("Reply yes to cancel the site visit or no to keep it.", False)
+        try:
+            result = cancel_crm_site_visit(conversation.id, flow["booking_id"])
+        except CRMRequestError:
+            logger.warning("Telegram site-visit cancellation failed.")
+            return ("I could not cancel that site visit right now. Please try again.", False)
+        _set_telegram_flow(enquiry, None)
+        db.commit()
+        return (f"Site visit {result.get('reference') or flow['booking_id']} has been cancelled.", False)
     if isinstance(flow, dict) and flow.get("type") == "reschedule_visit":
         flow = dict(flow)
+        if flow.get("step") == "select":
+            options = flow.get("options") or []
+            selected = next((
+                item for item in options
+                if text.casefold() in {
+                    str(item.get("id") or "").casefold(),
+                    str(item.get("reference") or "").casefold(),
+                }
+            ), None)
+            if selected is None and text.isdigit() and 1 <= int(text) <= len(options):
+                selected = options[int(text) - 1]
+            if selected is None:
+                return ("Reply with one of the Booking IDs listed above.", False)
+            flow.update(
+                step="date",
+                booking_id=selected["id"],
+                property_name=selected.get("property_name") or "your property",
+            )
+            _set_telegram_flow(enquiry, flow)
+            db.commit()
+            return ("What new date would you prefer? For example, tomorrow or 25 June.", False)
         if flow.get("step") == "date":
             visit_date = _telegram_visit_date(text)
             if visit_date is None:
@@ -1950,7 +2020,34 @@ def _handle_telegram_flow(
                     {"text": "Keep original time", "callback_data": "abortreschedule"},
                 ]]},
             )
-        return ("Use the buttons to confirm the new time, or send /cancel to stop.", False)
+        if flow.get("step") == "confirm" and text.casefold() in {"yes", "y", "confirm"}:
+            starts_at = datetime.combine(
+                date.fromisoformat(flow["visit_date"]),
+                time.fromisoformat(flow["visit_time"]),
+                tzinfo=ZoneInfo(TELEGRAM_TIMEZONE),
+            )
+            try:
+                result = reschedule_crm_site_visit(
+                    conversation.id,
+                    flow["booking_id"],
+                    starts_at.isoformat(),
+                    TELEGRAM_TIMEZONE,
+                )
+            except CRMRequestError:
+                logger.warning("Telegram site-visit rescheduling failed.")
+                return ("I could not update that site visit right now. Please try again.", False)
+            _set_telegram_flow(enquiry, None)
+            db.commit()
+            return (
+                f"Your site visit has been rescheduled to "
+                f"{_telegram_visit_display_time(result.get('starts_at') or starts_at.isoformat())}.",
+                False,
+            )
+        if flow.get("step") == "confirm" and text.casefold() in {"no", "n", "keep"}:
+            _set_telegram_flow(enquiry, None)
+            db.commit()
+            return ("Your original site-visit time is unchanged.", False)
+        return ("Reply yes to confirm the new time, or no to keep the original appointment.", False)
 
     if not isinstance(flow, dict):
         return None
@@ -2081,12 +2178,12 @@ def _handle_telegram_flow(
             "Please confirm this site-visit request:\n\n"
             f"Property: {flow['property_name']}\nLocation: {flow['property_location'] or 'See listing'}\n"
             f"Date: {flow['visit_date']}\nTime: {flow['visit_time']} ({TELEGRAM_TIMEZONE})\n"
-            f"Meeting point: {flow['meeting_location']}\n\nReply yes to submit, or /cancel to stop.",
+            f"Meeting point: {flow['meeting_location']}\n\nReply yes to submit, or no to stop.",
             False,
         )
     if step == "confirm":
         if text.casefold() not in {"yes", "y", "confirm"}:
-            return ("Reply yes to submit this request, or /cancel to stop.", False)
+            return ("Reply yes to submit this request, or no to stop.", False)
         property_source = flow.get("property_source") or "crm"
         is_haven_demo = property_source in {"haven_demo", "LOCAL_AI"}
         if is_haven_demo:
@@ -2164,7 +2261,150 @@ def _handle_telegram_flow(
 
     _set_telegram_flow(enquiry, None)
     db.commit()
-    return ("The site-visit flow expired. Send /booking to start again.", False)
+    return ("The site-visit flow expired. Ask me to book a site visit again.", False)
+
+
+def _advance_telegram_sales_turn(
+    db: Session,
+    conversation: Conversation,
+    enquiry: Enquiry,
+    text: str,
+) -> tuple[str, bool, dict[str, Any] | None, list[dict[str, str]] | None, str] | None:
+    sales_turn = advance_sales_conversation(
+        db,
+        enquiry,
+        text,
+        TELEGRAM_TIMEZONE,
+    )
+    if sales_turn is None:
+        return None
+
+    reply_control: dict[str, Any] = {}
+    if sales_turn.should_sync:
+        try:
+            if sales_turn.should_handoff:
+                reply_control = request_crm_conversation_handoff(
+                    db,
+                    conversation.id,
+                    build_handoff_summary(enquiry),
+                )
+                if (
+                    reply_control.get("mode") != "human"
+                    and not reply_control.get("waiting_for_employee")
+                ):
+                    raise CRMRequestError("No colleague is currently available for live chat.")
+            else:
+                reply_control = sync_crm_conversation_now(db, conversation.id)
+        except CRMRequestError as error:
+            logger.warning(
+                "HAVEN Telegram CRM sync failed (status=%s reason=%s).",
+                error.status if error.status is not None else "unavailable",
+                error.reason_code,
+            )
+            requirements = dict(enquiry.requirements or {})
+            if sales_turn.should_handoff:
+                requirements["live_chat_status"] = "UNAVAILABLE"
+                requirements["live_chat_workflow"] = {
+                    "status": "UNAVAILABLE",
+                    "conversation_id": conversation.id,
+                }
+                sales_turn.message = "Live chat isn't available right now. Would you prefer a phone call?"
+            else:
+                workflow = dict(requirements.get("callback_workflow") or {})
+                workflow.update(status="RETRY_REQUIRED", state="submitting_callback")
+                requirements["callback_workflow"] = workflow
+                callback = dict(requirements.get("callback_enquiry") or {})
+                callback.update(status="RETRY_REQUIRED", assignment_status="PENDING")
+                requirements["callback_enquiry"] = callback
+                requirements["callback_status"] = "RETRY_REQUIRED"
+                callback_requests = requirements.get("callback_requests")
+                if isinstance(callback_requests, list):
+                    requirements["callback_requests"] = [
+                        callback
+                        if isinstance(item, dict)
+                        and item.get("request_id") == callback.get("request_id")
+                        else item
+                        for item in callback_requests
+                    ]
+                sales_turn.message = (
+                    "I couldn't confirm that the property team received your callback request. "
+                    "Your request is still here; please ask me to retry."
+                )
+                sales_turn.retry_required = True
+            enquiry.requirements = requirements
+        else:
+            requirements = dict(enquiry.requirements or {})
+            sales_state = dict(requirements.get("sales_assistant") or {})
+            if sales_turn.should_handoff:
+                sales_state.update(
+                    status="active",
+                    step="live_chat",
+                    live_chat_status="WAITING",
+                    crm_sync_status="saved",
+                )
+                requirements["live_chat_status"] = "WAITING"
+                requirements["live_chat_workflow"] = {
+                    "status": "WAITING_FOR_EMPLOYEE",
+                    "conversation_id": conversation.id,
+                }
+                enquiry.lead_status = "New"
+                sales_turn.message = (
+                    "I'll connect you with an available property consultant. "
+                    "Please wait while we connect you."
+                )
+            elif requirements.get("callback_requested"):
+                sales_state.update(
+                    status="complete",
+                    step="after_callback",
+                    crm_sync_status="saved",
+                )
+                workflow = dict(requirements.get("callback_workflow") or {})
+                workflow.update(
+                    status="PENDING_ASSIGNMENT",
+                    assignment_status="PENDING",
+                    state="awaiting_employee_assignment",
+                )
+                requirements["callback_workflow"] = workflow
+                callback = dict(requirements.get("callback_enquiry") or {})
+                callback.update(status="PENDING_ASSIGNMENT", assignment_status="PENDING")
+                requirements["callback_enquiry"] = callback
+                requirements["callback_status"] = "PENDING_ASSIGNMENT"
+                callback_requests = requirements.get("callback_requests")
+                if isinstance(callback_requests, list):
+                    requirements["callback_requests"] = [
+                        callback
+                        if isinstance(item, dict)
+                        and item.get("request_id") == callback.get("request_id")
+                        else item
+                        for item in callback_requests
+                    ]
+                enquiry.lead_status = "New"
+                sales_turn.message = (
+                    "Your callback request has been received by our property team and is awaiting "
+                    "employee assignment. We’ll update you when a colleague is assigned."
+                )
+            requirements["sales_assistant"] = sales_state
+            enquiry.requirements = requirements
+
+    response_parts = [sales_turn.message]
+    if sales_turn.properties:
+        response_parts.append(_telegram_property_list(sales_turn.properties[:4]))
+    if sales_turn.followup_message:
+        response_parts.append(sales_turn.followup_message)
+    control = (
+        "human"
+        if reply_control.get("mode") == "human"
+        else "waiting"
+        if reply_control.get("waiting_for_employee")
+        else "ai"
+    )
+    return (
+        "\n\n".join(part for part in response_parts if part),
+        False,
+        None,
+        _telegram_property_images(sales_turn.properties) if sales_turn.properties else None,
+        control,
+    )
 
 
 def _persist_channel_reply(
@@ -3065,10 +3305,8 @@ def inbound_channel_message(
         }
 
     control_state = get_crm_conversation_state(db, conversation_id)
-    is_telegram_command = channel == "telegram" and payload.message.lstrip().startswith("/")
     if (
         (control_state["mode"] == "human" or control_state.get("waiting_for_employee"))
-        and not is_telegram_command
     ):
         return {
             "conversation_id": conversation_id,
@@ -3084,12 +3322,31 @@ def inbound_channel_message(
             if payload.callback_data is not None
             else payload.message
         )
-        telegram_reply = _handle_telegram_flow(db, conversation, enquiry, telegram_message)
+        raw_message = (payload.message or "").strip()
+        raw_command = (
+            raw_message.split(maxsplit=1)[0].split("@", 1)[0].casefold()
+            if raw_message.startswith("/")
+            else ""
+        )
+        if raw_command and raw_command != "/start" and payload.callback_data is None:
+            telegram_reply = (
+                "Please send your request as a normal message.",
+                False,
+            )
+        else:
+            telegram_reply = _handle_telegram_flow(db, conversation, enquiry, telegram_message)
+        if telegram_reply is None and payload.callback_data is None:
+            telegram_reply = _advance_telegram_sales_turn(
+                db,
+                conversation,
+                enquiry,
+                payload.message,
+            )
         if telegram_reply is not None:
             answer, already_persisted = telegram_reply[:2]
             reply_markup = telegram_reply[2] if len(telegram_reply) > 2 else None
             property_images = telegram_reply[3] if len(telegram_reply) > 3 else None
-            command_control = (
+            command_control = telegram_reply[4] if len(telegram_reply) > 4 else (
                 "human"
                 if control_state["mode"] == "human"
                 else "waiting"
