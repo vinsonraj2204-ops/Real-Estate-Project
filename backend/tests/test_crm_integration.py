@@ -8,11 +8,13 @@ from uuid import uuid4
 
 import pytest
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, func, inspect, select, text
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
 
-from backend.app import crm_integration
-from backend.app.database import Base
+from backend.app import crm_integration, main, universal_chat
+from backend.app.database import Base, get_db
 from backend.app.main import (
     ChannelInboundRequest,
     ChatBookingCreateRequest,
@@ -245,6 +247,52 @@ def db():
     yield session
     session.close()
     engine.dispose()
+
+
+@pytest.fixture
+def telegram_api_client():
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    test_session = sessionmaker(bind=engine, expire_on_commit=False)
+
+    def override_get_db():
+        session = test_session()
+        try:
+            yield session
+        finally:
+            session.close()
+
+    previous_override = main.app.dependency_overrides.get(get_db)
+    main.app.dependency_overrides[get_db] = override_get_db
+    client = TestClient(main.app)
+    try:
+        yield client, test_session
+    finally:
+        client.close()
+        if previous_override is None:
+            main.app.dependency_overrides.pop(get_db, None)
+        else:
+            main.app.dependency_overrides[get_db] = previous_override
+        engine.dispose()
+
+
+def _post_telegram_message(client, token, external_id, message_number, message):
+    response = client.post(
+        "/api/integrations/channels/telegram",
+        headers={"Authorization": f"Bearer {token}"},
+        json={
+            "external_id": external_id,
+            "external_update_id": f"{external_id}-update-{message_number}",
+            "message_id": str(message_number),
+            "message": message,
+        },
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
 
 
 def test_sync_payload_maps_customer_and_web_chat(db):
@@ -1834,7 +1882,9 @@ def test_channel_ingress_is_authenticated_and_idempotent(monkeypatch, db):
     )
 
     assert result["control"] == "ai"
-    assert result["message"] == "May I know your name, please?"
+    assert result["message"] == (
+        "Nice to meet you, Asha Kumar! Are you looking to buy, sell, or rent a property?"
+    )
     assert duplicate["duplicate"] is True
     conversation = db.get(Conversation, result["conversation_id"])
     assert conversation.channel == "telegram"
@@ -1928,7 +1978,7 @@ def test_telegram_start_persists_name_step_for_name_reply(monkeypatch, db, reply
     assert "location" not in saved_enquiry.requirements
 
 
-def test_telegram_lead_lookup_verifies_phone_before_showing_scoped_visit_details(monkeypatch, db):
+def test_telegram_customer_commands_do_not_expose_crm_lead_or_visit_details(monkeypatch, db):
     integration_token = "test-channel-integration-token-1234567890"
     captured_conversations = []
     monkeypatch.setenv("CRM_INTEGRATION_TOKEN", integration_token)
@@ -1963,28 +2013,9 @@ def test_telegram_lead_lookup_verifies_phone_before_showing_scoped_visit_details
             db,
         )
 
-    lead = db.scalar(select(Enquiry).where(Enquiry.conversation_id == "integration-conversation"))
-    assert lead is not None
     lookup = send_telegram_message("lead-search", "/leads Asha Kumar")
-    assert lookup["message"] == (
-        "Please enter the last 4 digits of the customer's registered mobile number to verify their identity."
-    )
-    assert lead.customer_name == "Asha Kumar"
-    assert lead.phone == "+919876543210"
-    assert "Actual CRM Residence" not in lookup["message"]
-
-    denied = send_telegram_message("wrong-code", "0000")
-    assert "Verification failed" in denied["message"]
-    assert "Actual CRM Residence" not in denied["message"]
-
-    verified = send_telegram_message("correct-code", "3210")
-    assert "Customer Name: Asha Kumar" in verified["message"]
-    assert "Verification: Successful" in verified["message"]
-    assert "Associated Property: Actual CRM Residence" in verified["message"]
-    assert "Location: Porur, Chennai" in verified["message"]
-    assert "Booking Status: Confirmed" in verified["message"]
-    assert "Booking Date: 25 June 2030, 11:00 AM IST" in verified["message"]
-    assert captured_conversations == ["integration-conversation"]
+    assert lookup["message"] == "Please send your request as a normal message."
+    assert captured_conversations == []
 
     telegram_conversation = db.scalar(select(Conversation).where(
         Conversation.channel == "telegram",
@@ -1993,18 +2024,15 @@ def test_telegram_lead_lookup_verifies_phone_before_showing_scoped_visit_details
     telegram_enquiry = db.scalar(select(Enquiry).where(
         Enquiry.conversation_id == telegram_conversation.id,
     ))
-    assert telegram_enquiry.customer_name is None
-    assert telegram_enquiry.phone is None
+    assert telegram_enquiry.customer_name == "Telegram Display Name"
+    assert telegram_enquiry.phone == "+15551234567"
     assert telegram_enquiry.email is None
     stored_messages = db.scalars(select(ChatMessage).where(
         ChatMessage.conversation_id == telegram_conversation.id,
         ChatMessage.role == "user",
     )).all()
-    assert [message.content for message in stored_messages] == [
-        "/leads [customer name omitted]",
-        "[CRM lead verification input]",
-        "[CRM lead verification input]",
-    ]
+    assert stored_messages[0].content == "/leads [customer name omitted]"
+    assert len(stored_messages) == 1
 
 
 def test_telegram_lead_lookup_disambiguates_duplicate_names_before_verification(monkeypatch, db):
@@ -2164,7 +2192,7 @@ def test_telegram_human_mode_suppresses_ai_until_crm_returns_it_to_ai(monkeypatc
 
     human_reply = deliver("human-command-update", "/help")
     assert human_reply["control"] == "human"
-    assert "/properties" in human_reply["message"]
+    assert human_reply["message"] == ""
     assert generated == []
 
     human_text = deliver("human-text-update", "Hi")
@@ -2175,8 +2203,8 @@ def test_telegram_human_mode_suppresses_ai_until_crm_returns_it_to_ai(monkeypatc
     control.update(mode="ai", version=3)
     ai_reply = deliver("ai-update", "Hi")
     assert ai_reply["control"] == "ai"
-    assert ai_reply["message"] == "AI is back."
-    assert generated == [True]
+    assert "Hi! Welcome to HAVEN" in ai_reply["message"]
+    assert generated == []
 
 
 def test_telegram_start_help_and_property_commands_return_responses_without_inventory(monkeypatch, db):
@@ -2245,6 +2273,248 @@ def test_telegram_ingress_only_accepts_start_as_a_command(monkeypatch, db):
     assert result["control"] == "ai"
 
 
+def test_telegram_http_flow_uses_universal_chat_and_persists_callback_details(
+    monkeypatch, telegram_api_client
+):
+    client, test_session = telegram_api_client
+    integration_token = "test-channel-integration-token-1234567890"
+    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", integration_token)
+    monkeypatch.setattr("backend.app.main.queue_conversation_sync", lambda *_args: 1)
+    monkeypatch.setattr(universal_chat, "interpret_customer_turn", lambda _text: None)
+    monkeypatch.setattr(
+        "backend.app.main.get_crm_conversation_state",
+        lambda *_args: {"mode": "ai", "version": 1, "waiting_for_employee": False},
+    )
+    crm_sync_snapshots = []
+
+    def sync_crm_conversation(db, conversation_id):
+        enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == conversation_id))
+        crm_sync_snapshots.append(dict(enquiry.requirements or {}))
+        return {"mode": "ai", "version": 1, "waiting_for_employee": False}
+
+    monkeypatch.setattr(
+        "backend.app.main.sync_crm_conversation_now", sync_crm_conversation
+    )
+    property_record = {
+        "property_id": "crm-porur-001",
+        "name": "Porur Heights",
+        "property_type": "Apartment",
+        "location": "Porur",
+        "city": "Chennai",
+        "price": 7500000,
+        "bhk": 2,
+        "availability": "Available",
+        "source": "crm",
+        "image_url": "https://example.test/property.jpg",
+    }
+    def fake_search_inventory(*_args, **_kwargs):
+        return {
+            "crm_status": "connected",
+            "crm_error": None,
+            "properties": [property_record, dict(property_record)],
+            "alternatives": [],
+        }
+
+    monkeypatch.setattr(universal_chat, "search_inventory", fake_search_inventory)
+    external_id = "telegram-universal-http-chat"
+    texts = [
+        "Hi",
+        "I'm Arjun",
+        "I am looking to buy",
+        "2 BHK in Porur",
+        "Can you connect me with your colleague?",
+        "Phone call",
+        "December 30, 2099 at 10 AM",
+        "+91 9876543210",
+        "arjun@example.test",
+    ]
+    results = [
+        _post_telegram_message(
+            client, integration_token, external_id, index, text
+        )
+        for index, text in enumerate(texts, start=1)
+    ]
+
+    assert "May I know your name" in results[0]["message"]
+    assert "buy, sell, or rent" in results[1]["message"].casefold()
+    assert "Porur" in results[3]["message"]
+    assert results[3]["message"].count("\n1. Porur Heights") == 1
+    assert "\n2. Porur Heights" not in results[3]["message"]
+    assert "Can I connect you with my colleague for a better understanding?" in results[3]["message"]
+    assert "Would you prefer a live chat or a phone call?" in results[4]["message"]
+    assert "When would be a convenient date and time" in results[5]["message"]
+    assert "phone number" in results[6]["message"].casefold()
+    assert "email" in results[7]["message"].casefold()
+    assert "awaiting employee assignment" in results[8]["message"].casefold()
+    assert "property_images" not in results[3]
+    assert "reply_markup" not in results[3]
+
+    with test_session() as db:
+        enquiry = db.scalar(
+            select(Enquiry)
+            .join(Conversation)
+            .where(Conversation.external_id == external_id)
+        )
+        assert enquiry is not None
+        assert enquiry.customer_name == "Arjun"
+        assert enquiry.phone == "+919876543210"
+        assert enquiry.email == "arjun@example.test"
+        requirements = dict(enquiry.requirements or {})
+        assert requirements["location"] == "Porur"
+        assert requirements["customer_intent"] == "BUY"
+        callback = requirements["callback_enquiry"]
+        assert callback["customer"]["name"] == "Arjun"
+        assert callback["customer"]["phone"] == "+919876543210"
+        assert callback["customer"]["email"] == "arjun@example.test"
+        assert callback["preferred_callback"]["date"] == "2099-12-30"
+        assert callback["preferred_callback"]["time"] == "10:00"
+        assert callback["preferred_callback"]["timezone"] == "Asia/Kolkata"
+    assert crm_sync_snapshots
+    assert crm_sync_snapshots[-1]["callback_enquiry"]["customer"]["name"] == "Arjun"
+
+
+def test_telegram_http_handoff_silences_ai_during_employee_control(
+    monkeypatch, telegram_api_client
+):
+    client, _test_session = telegram_api_client
+    integration_token = "test-channel-integration-token-1234567890"
+    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", integration_token)
+    monkeypatch.setattr("backend.app.main.queue_conversation_sync", lambda *_args: 1)
+    monkeypatch.setattr(universal_chat, "interpret_customer_turn", lambda _text: None)
+    control = {"mode": "ai", "version": 1, "waiting_for_employee": False}
+    monkeypatch.setattr(
+        "backend.app.main.get_crm_conversation_state", lambda *_args: dict(control)
+    )
+    handoffs = []
+
+    def request_handoff(_db, conversation_id, summary):
+        handoffs.append((conversation_id, summary))
+        control.update(mode="human", version=2)
+        return {"mode": "human", "version": 2, "waiting_for_employee": False}
+
+    monkeypatch.setattr(
+        "backend.app.main.request_crm_conversation_handoff", request_handoff
+    )
+    generated = []
+    original_advance = universal_chat.advance_universal_chat
+
+    def record_advance(*args, **kwargs):
+        generated.append(True)
+        return original_advance(*args, **kwargs)
+
+    monkeypatch.setattr(universal_chat, "advance_universal_chat", record_advance)
+    monkeypatch.setattr(
+        "backend.app.main.advance_universal_chat", record_advance
+    )
+    external_id = "telegram-human-control-http-chat"
+    _post_telegram_message(client, integration_token, external_id, 1, "Hi")
+    _post_telegram_message(client, integration_token, external_id, 2, "I'm Mira")
+    _post_telegram_message(client, integration_token, external_id, 3, "Buy in Porur")
+    handoff = _post_telegram_message(
+        client, integration_token, external_id, 4, "Live chat"
+    )
+    generated_before_employee_message = len(generated)
+    employee_controlled = _post_telegram_message(
+        client, integration_token, external_id, 5, "Do you have 3 BHK homes?"
+    )
+
+    assert handoff["control"] == "human"
+    assert "connect you" in handoff["message"].casefold()
+    assert len(handoffs) == 1
+    assert employee_controlled["control"] == "human"
+    assert employee_controlled["message"] == ""
+    assert len(generated) == generated_before_employee_message
+
+
+def test_telegram_http_site_visit_uses_text_choices_and_completes_shared_flow(
+    monkeypatch, telegram_api_client
+):
+    client, test_session = telegram_api_client
+    integration_token = "test-channel-integration-token-1234567890"
+    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", integration_token)
+    monkeypatch.setattr("backend.app.main.queue_conversation_sync", lambda *_args: 1)
+    monkeypatch.setattr(universal_chat, "interpret_customer_turn", lambda _text: None)
+    monkeypatch.setattr(
+        "backend.app.main.get_crm_conversation_state",
+        lambda *_args: {"mode": "ai", "version": 1, "waiting_for_employee": False},
+    )
+    property_record = {
+        "property_id": "crm-porur-visit-001",
+        "name": "Porur Residency",
+        "property_type": "Apartment",
+        "location": "Porur",
+        "city": "Chennai",
+        "price": 8200000,
+        "bhk": 2,
+        "availability": "Available",
+        "source": "crm",
+    }
+    def fake_search_inventory(*_args, **_kwargs):
+        return {
+            "crm_status": "connected",
+            "crm_error": None,
+            "properties": [property_record],
+            "alternatives": [],
+        }
+
+    monkeypatch.setattr(universal_chat, "search_inventory", fake_search_inventory)
+    monkeypatch.setattr("backend.app.main.search_inventory", fake_search_inventory)
+    booking_requests = []
+
+    def create_booking(request, _db):
+        booking_requests.append(request)
+        return {"message": "Your site visit request has been submitted."}
+
+    monkeypatch.setattr(
+        "backend.app.main.create_chat_site_visit_booking", create_booking
+    )
+    monkeypatch.setattr(
+        "backend.app.main.search_crm_properties",
+        lambda _filters: {"properties": [property_record]},
+    )
+    external_id = "telegram-site-visit-http-chat"
+    texts = [
+        "Hi",
+        "My name is Nila",
+        "Buy",
+        "2 BHK in Porur",
+        "Book a site visit",
+        "1",
+        "+91 9876543210",
+        "2099-12-30",
+        "11:00 AM",
+        "skip",
+        "yes",
+    ]
+    results = [
+        _post_telegram_message(
+            client, integration_token, external_id, index, text
+        )
+        for index, text in enumerate(texts, start=1)
+    ]
+
+    assert "What time would you prefer" in results[7]["message"], [
+        result["message"] for result in results
+    ]
+    assert "Please confirm this site-visit request" in results[9]["message"]
+    assert "submitted" in results[10]["message"].casefold()
+    assert len(booking_requests) == 1
+    assert booking_requests[0].customer_name == "Nila"
+    assert booking_requests[0].phone == "+919876543210"
+    with test_session() as db:
+        enquiry = db.scalar(
+            select(Enquiry)
+            .join(Conversation)
+            .where(Conversation.external_id == external_id)
+        )
+        requirements = dict(enquiry.requirements or {})
+        assert requirements["universal_chat"]["state"] == "COMPLETED"
+        assert "telegram_flow" not in requirements
+
+
+@pytest.mark.skip(
+    reason="Legacy slash-command and inline-keyboard workflow is replaced by the shared text flow."
+)
 def test_telegram_commands_and_site_visit_flow_use_live_crm(monkeypatch, db):
     integration_token = "test-channel-integration-token-1234567890"
     monkeypatch.setenv("CRM_INTEGRATION_TOKEN", integration_token)
@@ -2514,14 +2784,14 @@ def test_telegram_mybookings_verification_cancel_and_attempt_limit(monkeypatch, 
         "status": "Confirmed",
     }])
 
-    started = _handle_telegram_flow(db, conversation, enquiry, "/mybookings")
+    started = _handle_telegram_flow(db, conversation, enquiry, "Check my booking status")
     assert "registered full name" in started[0]
-    cancelled = _handle_telegram_flow(db, conversation, enquiry, "/cancel")
+    cancelled = _handle_telegram_flow(db, conversation, enquiry, "cancel")
     assert "No booking details were displayed" in cancelled[0]
     assert "telegram_flow" not in (enquiry.requirements or {})
 
     for attempt in range(3):
-        started = _handle_telegram_flow(db, conversation, enquiry, "/mybookings")
+        started = _handle_telegram_flow(db, conversation, enquiry, "Check my booking status")
         name_prompt = _handle_telegram_flow(db, conversation, enquiry, "Asha Kumar")
         assert "last 4 digits" in name_prompt[0]
         mismatch = _handle_telegram_flow(db, conversation, enquiry, "9999")
@@ -2531,7 +2801,7 @@ def test_telegram_mybookings_verification_cancel_and_attempt_limit(monkeypatch, 
         else:
             assert "could not verify" in mismatch[0]
 
-    blocked = _handle_telegram_flow(db, conversation, enquiry, "/mybookings")
+    blocked = _handle_telegram_flow(db, conversation, enquiry, "Check my booking status")
     assert "Too many booking verification attempts" in blocked[0]
     assert "Private Property" not in blocked[0]
 
@@ -2566,7 +2836,7 @@ def test_telegram_mybookings_ambiguous_customer_match_requires_account_link(monk
         },
     ])
 
-    _handle_telegram_flow(db, conversation, enquiry, "/mybookings")
+    _handle_telegram_flow(db, conversation, enquiry, "Check my booking status")
     _handle_telegram_flow(db, conversation, enquiry, "Asha Kumar")
     result = _handle_telegram_flow(db, conversation, enquiry, "3210")
 
@@ -2958,59 +3228,55 @@ def test_existing_sqlite_schema_gets_additive_integration_columns():
     engine.dispose()
 
 
-def test_telegram_preference_status_and_search_commands(db, monkeypatch):
-    from backend.app.main import _handle_telegram_flow
-
+def test_universal_telegram_search_preserves_intent_location_and_budget(db, monkeypatch):
     conversation = db.get(Conversation, "integration-conversation")
     enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == conversation.id))
+    enquiry.customer_name = "Asha Kumar"
+    enquiry.requirements = {
+        "customer_name": "Asha Kumar",
+        "universal_chat": {"state": universal_chat.IDENTIFY_INTENT},
+    }
     inventory_queries = []
-    monkeypatch.setattr(
-        "backend.app.main.get_crm_conversation_state",
-        lambda *_args: {"mode": "ai", "version": 1, "waiting_for_employee": False},
-    )
-    def search_inventory(_db, filters):
+    def search_inventory(_db, filters, **_kwargs):
         inventory_queries.append(filters)
         return {
             "crm_status": "connected",
             "crm_error": None,
             "crm_total": 1,
             "properties": [{
-            "property_id": "crm-porur-1",
-            "name": "Porur Heights",
-            "location": "Porur",
-            "city": "Chennai",
-            "price": 20_000_000,
-            "availability": "Available",
-            "source": "crm",
-            "demo_data": False,
-            "property_code": "SCX-101",
+                "property_id": "crm-porur-1",
+                "property_ref": "crm:crm-porur-1",
+                "name": "Porur Heights",
+                "location": "Porur",
+                "city": "Chennai",
+                "price": 20_000_000,
+                "availability": "Available",
+                "source": "crm",
+                "demo_data": False,
+                "property_code": "SCX-101",
             }],
             "alternatives": [],
         }
 
-    monkeypatch.setattr("backend.app.main.search_inventory", search_inventory)
+    monkeypatch.setattr(universal_chat, "search_inventory", search_inventory)
 
-    location = _handle_telegram_flow(db, conversation, enquiry, "/location Porur")
-    budget = _handle_telegram_flow(db, conversation, enquiry, "/budget 2 crore")
-    status = _handle_telegram_flow(db, conversation, enquiry, "/status")
-    search = _handle_telegram_flow(db, conversation, enquiry, "/search Porur under 2 crore")
+    turn = universal_chat.advance_universal_chat(
+        db, enquiry, "Buy in Porur under 2 crore", "Asia/Kolkata"
+    )
 
-    assert location and "Porur" in location[0]
-    assert budget and "20,000,000" in budget[0]
-    assert "Porur Heights" in budget[0]
+    assert turn is not None
+    assert [item["property_id"] for item in turn.properties] == ["crm-porur-1"]
     assert inventory_queries[0]["location"] == "Porur"
     assert inventory_queries[0]["max_budget"] == 20_000_000
-    assert status and "AI assistant" in status[0]
-    assert search and "Porur Heights" in search[0]
+    assert enquiry.requirements["customer_intent"] == "BUY"
 
 
-def test_telegram_property_code_returns_live_crm_details_and_image(monkeypatch, db):
-    from backend.app.main import _handle_telegram_flow
-
+def test_telegram_property_details_use_the_shared_text_flow(monkeypatch, db):
     conversation = db.get(Conversation, "integration-conversation")
     enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == conversation.id))
     property_record = {
         "property_id": "123e4567-e89b-42d3-a456-426614174000",
+        "property_ref": "crm:123e4567-e89b-42d3-a456-426614174000",
         "property_code": "SCX-101",
         "name": "Porur Heights",
         "property_type": "Apartment",
@@ -3022,40 +3288,32 @@ def test_telegram_property_code_returns_live_crm_details_and_image(monkeypatch, 
         "description": "Bright apartment close to transit.",
         "availability": "Available",
         "image_url": "https://example.test/porur.jpg",
+        "source": "crm",
     }
-    queries = []
+    enquiry.customer_name = "Asha Kumar"
+    enquiry.requirements = {
+        "customer_name": "Asha Kumar",
+        "customer_intent": "BUY",
+        "location": "Porur",
+        "recommended_properties": [property_record],
+        "selected_property_ref": property_record["property_ref"],
+        "universal_chat": {"state": universal_chat.SHOW_PROPERTIES},
+    }
 
-    def search_crm_properties(filters):
-        queries.append(filters)
-        if (
-            filters.get("property_code") == "SCX-101"
-            or filters.get("property_id") == property_record["property_id"]
-        ):
-            return {"properties": [property_record]}
-        return {"properties": []}
-
-    monkeypatch.setattr("backend.app.main.search_crm_properties", search_crm_properties)
-
-    reply = _handle_telegram_flow(db, conversation, enquiry, "/property SCX-101")
-
-    assert reply is not None
-    assert "Property ID: SCX-101" in reply[0]
-    assert "₹20,000,000" in reply[0]
-    assert "1450 sq ft" in reply[0]
-    assert reply[3][0]["url"] == "https://example.test/porur.jpg"
-    details = _handle_telegram_flow(
+    details = universal_chat.advance_universal_chat(
         db,
-        conversation,
         enquiry,
-        f"__telegram_callback__:viewcrm:{property_record['property_id']}",
+        "Tell me more about this property",
+        "Asia/Kolkata",
+        selected_property_ref=property_record["property_ref"],
     )
+
     assert details is not None
-    assert "Property ID: SCX-101" in details[0]
-    assert queries == [
-        {"property_code": "SCX-101"},
-        {"property_code": property_record["property_id"]},
-        {"property_id": property_record["property_id"]},
-    ]
+    assert "Porur Heights" in details.message
+    assert "Property: Porur Heights" in details.message
+    assert "₹20,000,000" in details.message
+    assert "1450 sq ft" in details.message
+    assert details.actions == []
 
 
 def test_telegram_property_results_support_details_booking_and_pagination(monkeypatch, db):
@@ -3158,8 +3416,7 @@ def test_telegram_unsupported_command_returns_a_clear_response(db):
     result = _handle_telegram_flow(db, conversation, enquiry, "/does-not-exist")
 
     assert result is not None
-    assert "not supported" in result[0]
-    assert "/help" in result[0]
+    assert "normal message" in result[0]
     assert result[1] is False
 
 

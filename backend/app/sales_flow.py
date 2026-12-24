@@ -50,12 +50,13 @@ class SalesTurn:
 
 
 def _intent_from_text(text: str) -> tuple[str | None, str | None, str | None]:
-    if re.search(r"\b(?:sell|selling|seller|list my property|list my home)\b", text):
+    normalized = text.casefold()
+    if re.search(r"\b(?:sell|selling|seller|list my property|list my home)\b", normalized):
         return "SELL", "seller", "sale"
-    if re.search(r"\b(?:rent|rental|tenant|lease)\b", text):
+    if re.search(r"\b(?:rent|rental|tenant|lease)\b", normalized):
         return "RENT", "tenant", "rent"
-    if re.search(r"\b(?:buy|buying|purchase|purchasing|buyer|invest|investor)\b", text):
-        return "BUY", "investor" if re.search(r"\b(?:invest|investor)\b", text) else "buyer", "sale"
+    if re.search(r"\b(?:buy|buying|purchase|purchasing|buyer|invest|investor)\b", normalized):
+        return "BUY", "investor" if re.search(r"\b(?:invest|investor)\b", normalized) else "buyer", "sale"
     return None, None, None
 
 
@@ -506,6 +507,7 @@ def _looks_like_sales_request(text: str) -> bool:
 def _deduplicate_cross_source_properties(properties: list[dict[str, Any]]) -> list[dict[str, Any]]:
     crm_fingerprints: set[tuple[str, str, str]] = set()
     seen_refs: set[str] = set()
+    seen_source_ids: set[tuple[str, str]] = set()
     result: list[dict[str, Any]] = []
 
     def fingerprint(item: dict[str, Any]) -> tuple[str, str, str] | None:
@@ -528,9 +530,16 @@ def _deduplicate_cross_source_properties(properties: list[dict[str, Any]]) -> li
                 crm_fingerprints.add(key)
 
     for item in properties:
+        source = str(item.get("source") or item.get("property_source") or "").casefold()
+        property_id = str(item.get("property_id") or item.get("id") or "").casefold()
+        source_id = (source, property_id) if source and property_id else None
+        if source_id and source_id in seen_source_ids:
+            continue
         property_ref = str(item.get("property_ref") or "")
         if property_ref and property_ref in seen_refs:
             continue
+        if source_id:
+            seen_source_ids.add(source_id)
         if property_ref:
             seen_refs.add(property_ref)
         is_demo = item.get("demo_data") is True or item.get("source") == "haven_demo"

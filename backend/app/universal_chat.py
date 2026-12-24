@@ -443,7 +443,9 @@ def _is_human_request(text: str) -> bool:
 
 def _is_colleague_acceptance(text: str) -> bool:
     return bool(re.search(
-        r"\b(?:ok(?:ay)?|sure|yes|please)\b.{0,40}\bconnect\b.{0,30}\bcolleague\b",
+        r"\b(?:ok(?:ay)?|sure|yes|please)\b.{0,40}\bconnect\b.{0,30}\bcolleague\b"
+        r"|\b(?:can|could|would)\s+you\s+(?:please\s+)?connect\b.{0,35}\bcolleague\b"
+        r"|\bconnect\s+(?:me\s+)?with\s+(?:my|your|a|the)?\s*colleague\b",
         text,
         re.IGNORECASE,
     ))
@@ -460,6 +462,7 @@ def _is_phone_call(text: str) -> bool:
 def _is_site_visit(text: str) -> bool:
     return bool(re.search(
         r"\b(?:site[\s-]?visit|property visit|book(?:ing)? (?:a )?visit|"
+        r"book (?:this|the) (?:property|listing)|"
         r"schedule.{0,20}visit|arrange.{0,20}visit)\b",
         text,
         re.IGNORECASE,
@@ -643,12 +646,13 @@ def _advance_universal_chat_rules(
         requirements["customer_type"] = customer_type
         requirements["transaction_type"] = transaction_type
 
-    location = _extract_location(text, False)
+    location = None if _is_phone_call(text) else _extract_location(text, False)
     if (
         location is None
         and state == COLLECT_LOCATION
         and intent is None
         and not name
+        and not _is_phone_call(text)
         and not re.search(
             r"\b(?:want|need|looking|searching|find|buy|buying|sell|selling|rent|rental|renting|lease|"
             r"property|properties|home|house|apartment|flat|villa|plot|land|commercial|bhk|budget)\b",

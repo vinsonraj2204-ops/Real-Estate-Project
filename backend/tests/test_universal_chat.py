@@ -546,7 +546,48 @@ def test_telegram_live_chat_handoff_enters_waiting_state(monkeypatch):
 
     assert response[4] == "waiting"
     assert "Please wait" in response[0]
+    assert response[2] is None
+    assert response[3] is None
     assert handoffs == [True]
+
+
+def test_telegram_colleague_request_advances_to_text_communication_choices():
+    db = make_db()
+    eq = enquiry(db)
+    eq.customer_name = "Bachan"
+    eq.requirements = {
+        "customer_name": "Bachan",
+        "customer_intent": "BUY",
+        "location": "Porur",
+        "universal_chat": {"state": universal_chat.SHOW_PROPERTIES},
+    }
+
+    turn = universal_chat.advance_universal_chat(
+        db, eq, "Can you connect with your colleague?", "Asia/Kolkata",
+    )
+
+    assert turn.message == universal_chat.COMMUNICATION_CHOICE_PROMPT
+    assert eq.requirements["universal_chat"]["state"] == universal_chat.SELECT_COMMUNICATION
+    assert turn.actions == []
+
+
+def test_phone_call_is_not_interpreted_as_location_during_location_collection():
+    db = make_db()
+    eq = enquiry(db)
+    eq.customer_name = "Bachan"
+    eq.requirements = {
+        "customer_name": "Bachan",
+        "customer_intent": "BUY",
+        "universal_chat": {"state": universal_chat.COLLECT_LOCATION},
+    }
+
+    turn = universal_chat.advance_universal_chat(
+        db, eq, "Phone call", "Asia/Kolkata",
+    )
+
+    assert turn.message == "When would be a convenient date and time for our colleague to call you?"
+    assert "location" not in eq.requirements
+    assert eq.requirements["callback_workflow"]["state"] == "awaiting_callback_datetime"
 
 
 def test_telegram_plain_text_booking_check_keeps_identity_verification(monkeypatch):
@@ -586,6 +627,7 @@ def test_telegram_plain_text_site_visit_uses_existing_booking_confirmation(monke
     db = make_db()
     eq = enquiry(db)
     conversation = db.query(Conversation).filter_by(id=eq.conversation_id).one()
+    eq.customer_name = "Bachan"
     eq.email = "bachan@example.com"
     property_item = {
         "property_id": "property-1",
@@ -598,6 +640,14 @@ def test_telegram_plain_text_site_visit_uses_existing_booking_confirmation(monke
         "source": "crm",
         "availability": "Available",
     }
+    eq.requirements = {
+        "customer_name": "Bachan",
+        "customer_intent": "BUY",
+        "location": "Porur",
+        "recommended_properties": [property_item],
+        "universal_chat": {"state": universal_chat.SHOW_PROPERTIES},
+    }
+    monkeypatch.setattr(universal_chat, "interpret_customer_turn", lambda _text: None)
     monkeypatch.setattr(
         main,
         "_telegram_inventory",
@@ -615,12 +665,14 @@ def test_telegram_plain_text_site_visit_uses_existing_booking_confirmation(monke
         lambda payload, _db: submitted.append(payload) or {"message": "Site visit request received."},
     )
 
-    started = main._handle_telegram_flow(
+    started = main._advance_telegram_sales_turn(
         db, conversation, eq, "Book a site visit",
     )
-    assert "Choose a property" in started[0]
-    main._handle_telegram_flow(db, conversation, eq, "1")
-    main._handle_telegram_flow(db, conversation, eq, "Bachan")
+    assert started is not None
+    assert "visit this property" in started[0]
+    selection = main._handle_telegram_flow(db, conversation, eq, "1")
+    assert selection is not None
+    assert "phone number" in selection[0]
     main._handle_telegram_flow(db, conversation, eq, "+91 98765 43210")
     main._handle_telegram_flow(db, conversation, eq, "30 December 2099")
     main._handle_telegram_flow(db, conversation, eq, "11:30 AM")
@@ -969,7 +1021,7 @@ def test_human_request_offers_typed_live_chat_and_callback_choices():
     assert turn.should_handoff is False
 
 
-def test_property_followup_actions_route_to_colleague_site_visit_and_details(monkeypatch):
+def test_property_followup_text_routes_to_colleague_site_visit_and_details(monkeypatch):
     db = make_db()
     eq = enquiry(db)
     listing = {
@@ -993,8 +1045,8 @@ def test_property_followup_actions_route_to_colleague_site_visit_and_details(mon
     connect = universal_chat.advance_universal_chat(
         db, eq, "Connect with a Colleague", "Asia/Kolkata",
     )
-    assert connect.actions == universal_chat.COMMUNICATION_ACTIONS
-    assert connect.message == universal_chat.PROPERTY_FOLLOWUP
+    assert connect.actions == []
+    assert connect.message == universal_chat.COMMUNICATION_CHOICE_PROMPT
 
     visit = universal_chat.advance_universal_chat(
         db, eq, "Book a Site Visit", "Asia/Kolkata",

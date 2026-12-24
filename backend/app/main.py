@@ -890,7 +890,12 @@ def _telegram_property_images(properties: list[dict[str, Any]], limit: int = 5) 
     return images
 
 
-def _telegram_property_list(properties: list[dict[str, Any]], offset: int = 0) -> str:
+def _telegram_property_list(
+    properties: list[dict[str, Any]],
+    offset: int = 0,
+    *,
+    text_only: bool = False,
+) -> str:
     lines = ["Available properties:"]
     page = properties[offset:offset + 5]
     logger.info(
@@ -923,7 +928,11 @@ def _telegram_property_list(properties: list[dict[str, Any]], offset: int = 0) -
             f"Description: {description[:180] or 'No description provided.'}",
         ])
     lines.extend(["", f"Page {offset // 5 + 1} of {max(1, (len(properties) + 4) // 5)}."])
-    lines.append("Use View Details for more information or Book Site Visit to request a visit.")
+    lines.append(
+        "Reply with a property name or ID for details."
+        if text_only
+        else "Use View Details for more information or Book Site Visit to request a visit."
+    )
     return "\n".join(lines)
 
 
@@ -1534,6 +1543,10 @@ def _handle_telegram_flow(
         db.commit()
         return ("Please enter your registered full name to verify your booking.", False)
     if not command and isinstance(flow, dict) and flow.get("type") == "my_bookings_verification":
+        if text.casefold() in {"cancel", "stop", "never mind"}:
+            _set_telegram_flow(enquiry, None)
+            db.commit()
+            return ("Booking verification was cancelled. No booking details were displayed.", False)
         try:
             expires_at = datetime.fromisoformat(str(flow.get("expires_at", "")))
         except ValueError:
@@ -1697,38 +1710,6 @@ def _handle_telegram_flow(
             logger.warning("Telegram customer handoff request failed.")
             return ("I could not connect you to the property team just now. Please try again shortly.", False)
         return ("A team member has been notified and will reply here soon. Please wait.", False)
-    if not flow and re.search(
-        r"\b(?:book\s+(?:this|a|the|site)|site\s+visit|(?:visit|tour)\s+(?:this|the)\s+property|"
-        r"(?:arrange|schedule)\s+(?:a|the)\s+(?:site\s+)?visit)\b",
-        text,
-        re.IGNORECASE,
-    ):
-        properties, error = _telegram_inventory(db, "all")
-        if error:
-            return (f"{error} Please try again later.", False)
-        if not properties:
-            return ("The live CRM inventory query returned zero available listings.", False)
-        options = [
-            {
-                **item,
-                "id": str(item["property_id"]),
-                "name": item.get("name") or "Property",
-                "location": item.get("location") or "",
-                "city": item.get("city") or "",
-                "source": item.get("source") or "crm",
-            }
-            for item in properties
-            if item.get("property_id")
-        ]
-        _set_telegram_flow(enquiry, {"type": "booking", "step": "select", "options": options, "page": 0})
-        db.commit()
-        return (
-            "I can help arrange that. Choose a property from CRM or Haven inventory:",
-            False,
-            _telegram_property_keyboard(properties),
-            _telegram_property_images(properties),
-        )
-
     if callback.startswith("propertypage:"):
         try:
             offset = int(callback.removeprefix("propertypage:"))
@@ -2086,6 +2067,10 @@ def _handle_telegram_flow(
     if step == "name":
         if not 2 <= len(text) <= 160:
             return ("Please enter your full name (2 to 160 characters).", False)
+        requirements = dict(enquiry.requirements or {})
+        requirements["customer_name"] = text
+        enquiry.requirements = requirements
+        enquiry.customer_name = text
         flow.update(customer_name=text, step="phone")
         _set_telegram_flow(enquiry, flow)
         db.commit()
@@ -2094,6 +2079,10 @@ def _handle_telegram_flow(
         phone = re.sub(r"[^\d+]", "", text)
         if not 10 <= len(re.sub(r"\D", "", phone)) <= 15 or len(phone) > 18:
             return ("Please enter a valid phone number with 10 to 15 digits.", False)
+        requirements = dict(enquiry.requirements or {})
+        requirements["phone"] = phone
+        enquiry.requirements = requirements
+        enquiry.phone = phone
         flow.update(phone=phone, step="date")
         _set_telegram_flow(enquiry, flow)
         db.commit()
@@ -2118,10 +2107,11 @@ def _handle_telegram_flow(
         _set_telegram_flow(enquiry, flow)
         db.commit()
         return (
-            _telegram_property_list(properties) + "\nReply with the number of your choice.",
+            _telegram_property_list(properties, text_only=True)
+            + "\nReply with a property name, property ID, or list number to continue.",
             False,
-            _telegram_property_keyboard(properties),
-            _telegram_property_images(properties),
+            None,
+            None,
         )
     if step == "select":
         options = flow.get("options", [])
@@ -2148,9 +2138,25 @@ def _handle_telegram_flow(
             step="name",
         )
         flow.pop("options", None)
+        requirements = dict(enquiry.requirements or {})
+        customer_name = (
+            flow.get("customer_name")
+            or enquiry.customer_name
+            or requirements.get("customer_name")
+        )
+        phone = flow.get("phone") or enquiry.phone or requirements.get("phone")
+        if customer_name:
+            flow["customer_name"] = customer_name
+        if phone:
+            flow["phone"] = phone
+        flow["step"] = "date" if customer_name and phone else "name" if not customer_name else "phone"
         _set_telegram_flow(enquiry, flow)
         db.commit()
-        return ("What full name should I use for the site-visit request?", False)
+        if not customer_name:
+            return ("What full name should I use for the site-visit request?", False)
+        if not phone:
+            return ("What phone number should our property team use to contact you?", False)
+        return ("What date would you prefer? For example, 20 December or 2027-01-20.", False)
     if step == "date":
         visit_date = _telegram_visit_date(text)
         if visit_date is None:
@@ -2262,6 +2268,13 @@ def _handle_telegram_flow(
             enquiry.requirements = restored
             db.commit()
             return (error.detail if isinstance(error.detail, str) else "The booking could not be submitted.", False)
+        requirements = dict(enquiry.requirements or {})
+        universal_flow = dict(requirements.get("universal_chat") or {})
+        if universal_flow.get("state") == "SITE_VISIT_BOOKING":
+            universal_flow["state"] = "COMPLETED"
+            requirements["universal_chat"] = universal_flow
+            enquiry.requirements = requirements
+            db.commit()
         logger.info("Telegram site visit booking submitted.")
         return (result["message"], True)
 
@@ -2276,7 +2289,7 @@ def _advance_telegram_sales_turn(
     enquiry: Enquiry,
     text: str,
 ) -> tuple[str, bool, dict[str, Any] | None, list[dict[str, str]] | None, str] | None:
-    sales_turn = advance_sales_conversation(
+    sales_turn = advance_universal_chat(
         db,
         enquiry,
         text,
@@ -2394,9 +2407,26 @@ def _advance_telegram_sales_turn(
 
     response_parts = [sales_turn.message]
     if sales_turn.properties:
-        response_parts.append(_telegram_property_list(sales_turn.properties[:4]))
+        response_parts.append(_telegram_property_list(sales_turn.properties[:4], text_only=True))
     if sales_turn.followup_message:
         response_parts.append(sales_turn.followup_message)
+    requirements = dict(enquiry.requirements or {})
+    universal_state = (requirements.get("universal_chat") or {}).get("state")
+    if universal_state == "SITE_VISIT_BOOKING":
+        properties = requirements.get("recommended_properties") or []
+        options = _telegram_property_options(properties)
+        if options:
+            requirements["telegram_flow"] = {
+                "type": "booking",
+                "step": "select",
+                "options": options,
+                "page": 0,
+            }
+            response_parts.append("Reply with the property name, property ID, or list number to continue.")
+        else:
+            requirements["telegram_flow"] = {"type": "booking", "step": "property"}
+        enquiry.requirements = requirements
+        db.commit()
     control = (
         "human"
         if reply_control.get("mode") == "human"
@@ -2408,7 +2438,7 @@ def _advance_telegram_sales_turn(
         "\n\n".join(part for part in response_parts if part),
         False,
         None,
-        _telegram_property_images(sales_turn.properties) if sales_turn.properties else None,
+        None,
         control,
     )
 
@@ -3257,9 +3287,9 @@ def inbound_channel_message(
         enquiry = Enquiry(conversation_id=conversation_id)
         db.add(enquiry)
     if channel == "telegram":
-        enquiry.customer_name = None
-        enquiry.email = None
-        enquiry.phone = None
+        enquiry.customer_name = payload.customer_name or enquiry.customer_name
+        enquiry.email = payload.customer_email or enquiry.email
+        enquiry.phone = payload.customer_phone or enquiry.phone
         stored_message = _telegram_stored_inbound_message(enquiry, payload.message)
     else:
         enquiry.customer_name = payload.customer_name or enquiry.customer_name
