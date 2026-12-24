@@ -2472,26 +2472,36 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
             "control": "waiting",
             **({"customer_session_token": issued_session_token} if issued_session_token else {}),
         }
-    if not has_prior_messages and re.fullmatch(
+    if (not has_prior_messages or opening_messages) and re.fullmatch(
         r"\s*(?:hi|hello|hey|good (?:morning|afternoon|evening))(?:\s+there)?[!?., ]*",
         payload.message,
         re.IGNORECASE,
     ):
+        name_question = ChatMessage(
+            conversation_id=conversation_id,
+            role="model",
+            content="May I know your name, please?",
+            external_id=_web_chat_external_id(payload.message_id, "followup"),
+            channel=conversation.channel or "live_chat",
+            created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+        )
         if payload.greeting_shown:
             requirements = dict(enquiry.requirements or {})
             requirements["universal_chat"] = {"state": COLLECT_NAME}
             enquiry.requirements = requirements
+            db.add(name_question)
             db.flush()
+            queue_conversation_sync(db, conversation, enquiry, [name_question])
+            db.commit()
             return {
                 "conversation_id": conversation_id,
-                "message": "",
+                "message": name_question.content,
                 "properties": [],
-                "messages": _serialize_chat_turn(opening_messages, user_message, []),
-                "assistant_messages": [],
+                "messages": _serialize_chat_turn(opening_messages, user_message, [name_question]),
+                "assistant_messages": [_serialize_chat_message(name_question)],
                 "demo_data": False,
                 "control": "ai",
                 "response_role": "assistant",
-                "suppress_response": True,
                 "customer_context": _chat_customer_context(enquiry),
                 **({"customer_session_token": issued_session_token} if issued_session_token else {}),
             }
@@ -2507,17 +2517,22 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
             channel=conversation.channel or "live_chat",
             created_at=datetime.now(timezone.utc).replace(tzinfo=None),
         )
-        db.add(assistant_message)
+        name_question.external_id = _web_chat_external_id(payload.message_id, "followup")
+        db.add_all([assistant_message, name_question])
         conversation.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
         db.flush()
-        queue_conversation_sync(db, conversation, enquiry, [assistant_message])
+        queue_conversation_sync(db, conversation, enquiry, [assistant_message, name_question])
         db.commit()
         return {
             "conversation_id": conversation_id,
             "message": answer,
             "properties": [],
-            "messages": _serialize_chat_turn(opening_messages, user_message, [assistant_message]),
-            "assistant_messages": [_serialize_chat_message(assistant_message)],
+            "followup_message": name_question.content,
+            "messages": _serialize_chat_turn(opening_messages, user_message, [assistant_message, name_question]),
+            "assistant_messages": [
+                _serialize_chat_message(assistant_message),
+                _serialize_chat_message(name_question),
+            ],
             "demo_data": False,
             "control": "ai",
             "response_role": "assistant",
@@ -2681,11 +2696,14 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                 requirements["sales_assistant"] = flow
                 if callback_requested and not sales_turn.should_handoff:
                     callback_workflow = dict(requirements.get("callback_workflow") or {})
-                    callback_workflow["status"] = "RECORDED"
+                    callback_workflow["status"] = "PENDING_ASSIGNMENT"
+                    callback_workflow["assignment_status"] = "PENDING"
                     requirements["callback_workflow"] = callback_workflow
                     callback_enquiry = dict(requirements.get("callback_enquiry") or {})
-                    callback_enquiry["status"] = "RECORDED"
+                    callback_enquiry["status"] = "PENDING_ASSIGNMENT"
+                    callback_enquiry["assignment_status"] = "PENDING"
                     requirements["callback_enquiry"] = callback_enquiry
+                    requirements["callback_status"] = "PENDING_ASSIGNMENT"
                     callback_requests = requirements.get("callback_requests")
                     if isinstance(callback_requests, list):
                         requirements["callback_requests"] = [
@@ -2700,9 +2718,8 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                 crm_sync_status = "saved"
                 if callback_requested and not sales_turn.should_handoff:
                     sales_turn.message = (
-                        f"Thanks, {enquiry.customer_name or 'there'}! Your callback details have been saved. "
-                        "The call is not scheduled yet; please wait for the property team to confirm "
-                        "availability.\n\nHave a great day! Is there anything else I can help you with?"
+                        "Your callback request is with the property team. Assignment is pending. "
+                        "The call is not scheduled until the team confirms availability."
                     )
                 elif not sales_turn.should_handoff:
                     customer_name = enquiry.customer_name or "Thank you"
@@ -2786,6 +2803,9 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                 else "ai"
             ),
             **({"live_chat_status": live_chat_status} if live_chat_status else {}),
+            "callback_requested": bool(
+                (enquiry.requirements or {}).get("callback_requested")
+            ),
             **({"crm_sync_status": crm_sync_status} if crm_sync_status else {}),
             **({"retry_available": True} if sales_turn.retry_required else {}),
             **({"customer_session_token": issued_session_token} if issued_session_token else {}),

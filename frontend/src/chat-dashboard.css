@@ -503,8 +503,23 @@
   display: flex;
   flex-direction: column;
   max-width: none;
-  height: calc(100dvh - 151px);
+  flex: 1 1 0;
+  height: auto;
   min-height: 0;
+}
+
+.chat-page-content {
+  display: flex;
+  flex-direction: column;
+  height: calc(100dvh - 70px);
+  min-height: 0;
+  overflow: hidden;
+  padding-bottom: 14px;
+  padding-top: 14px;
+}
+
+.chat-page-content > .error-banner {
+  flex: 0 0 auto;
 }
 
 .chat-heading {
@@ -532,7 +547,7 @@
 
 .chat-workspace {
   display: flex;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   flex-direction: column;
   height: auto;
   min-height: 0;
@@ -581,7 +596,35 @@
   display: grid;
   gap: 16px;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  flex: 0 0 auto;
+  margin-top: 8px;
+}
+
+.chat-support-cards-active {
+  gap: 0;
+  grid-template-columns: minmax(0, 1fr);
+  margin-top: 6px;
+}
+
+.chat-support-cards-active .concierge-note {
+  display: none;
+}
+
+.chat-page-content .chat-welcome {
+  padding-bottom: 20px;
+  padding-top: 22px;
+}
+
+.chat-page-content .chat-welcome-mark {
+  margin-bottom: 16px;
+}
+
+.chat-page-content .chat-welcome-prompts {
   margin-top: 16px;
+}
+
+.composer-wrap {
+  flex: 0 0 auto;
 }
 
 .chat-support-cards .concierge-note {
@@ -597,13 +640,27 @@
 
 @media (max-width: 620px) {
   .assistant-page {
-    height: calc(100dvh - 125px);
     min-height: 0;
+  }
+
+  .chat-page-content {
+    height: calc(100dvh - 55px);
+    padding-bottom: max(10px, env(safe-area-inset-bottom));
+    padding-top: 10px;
+  }
+
+  .chat-heading-empty {
+    margin-bottom: 8px;
+  }
+
+  .chat-page-content .chat-welcome {
+    padding: 18px 5px;
   }
 
   .chat-support-cards {
     grid-template-columns: minmax(0, 1fr);
   }
+
 }
 
 /* Keep rendered bot messages compact and let chat scroll independently. */

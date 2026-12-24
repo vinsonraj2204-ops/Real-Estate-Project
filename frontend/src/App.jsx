@@ -553,7 +553,6 @@ function ChatBubble({
   onSelectBookingEdit,
   onRequestTeamChat,
   onDeclineTeamChat,
-  onWorkflowAction,
   onSelectProperty,
   selectedPropertyRef,
   bookingTimeLeft,
@@ -563,9 +562,6 @@ function ChatBubble({
   const sender = chatMessageSender(item);
   const ownMessage = sender === "employee";
   const aiMessage = sender === "assistant";
-  const workflowActions = (item.actions || []).filter(
-    (action) => action.type !== "property_selection",
-  );
   const telegramBotUsername = String(item.bookingConfirmation?.telegramBotUsername || "").replace(/^@/, "");
   const telegramBotLink = /^[A-Za-z0-9_]{5,32}$/.test(telegramBotUsername)
     ? `https://t.me/${telegramBotUsername}?start=booking_lookup`
@@ -577,21 +573,6 @@ function ChatBubble({
         {aiMessage && <span className="chat-ai-label">{CHATBOT_NAME}</span>}
         {ownMessage && item.sender_name && <span className="chat-employee-label">{item.sender_name}</span>}
         {item.role === "user" ? <div className="bubble-text">{item.content}</div> : <MarkdownMessage>{item.content}</MarkdownMessage>}
-        {aiMessage && workflowActions.length > 0 && (
-          <div className="booking-inline-actions team-chat-options" aria-label="Choose how to connect">
-            {workflowActions.map((action) => (
-              <button
-                type="button"
-                className={action.value.toLowerCase() === "phone call" ? "secondary" : ""}
-                key={action.value}
-                onClick={() => onWorkflowAction(action.value)}
-                disabled={bookingSubmitting}
-              >
-                {action.label}
-              </button>
-            ))}
-          </div>
-        )}
         {item.properties?.length > 0 && (
           <div className="chat-property-list">
             {item.properties.map((property) => {
@@ -1001,7 +982,10 @@ function App() {
         setCustomerContext((current) => ({ ...current, ...result.customer_context }));
       }
       const restoredLiveChatStatus = result.requirements?.live_chat_workflow?.status;
-      if (restoredLiveChatStatus === "WAITING_FOR_EMPLOYEE") {
+      if (
+        restoredLiveChatStatus === "WAITING_FOR_EMPLOYEE"
+        || result.requirements?.callback_requested === true
+      ) {
         setLiveChatStatus("waiting");
       }
       const restoredCrmSyncStatus = result.requirements?.sales_assistant?.crm_sync_status || null;
@@ -1346,6 +1330,7 @@ function App() {
       } else if (result.live_chat_status === "UNAVAILABLE") {
         setLiveChatStatus("unavailable");
       }
+      if (result.callback_requested) setLiveChatStatus("waiting");
       if (result.control === "human") setSection("chat");
       const responseProperties = result.properties || [];
       const hasBookableProperties = responseProperties.length > 0;
@@ -2404,7 +2389,7 @@ function App() {
           </div>
         </header>
 
-        <div className="page-content">
+        <div className={`page-content${section === "chat" ? " chat-page-content" : ""}`}>
           {error && <div className="error-banner"><CircleHelp size={16} />{error}<button onClick={() => setError("")}><X size={14} /></button></div>}
           {section === "chat" && (
             <section className="assistant-page">
@@ -2454,7 +2439,6 @@ function App() {
                           onSelectBookingEdit={selectBookingEdit}
                           onRequestTeamChat={requestTeamMemberChat}
                           onDeclineTeamChat={() => handleBookingFollowUp("No, thank you")}
-                          onWorkflowAction={(action) => sendMessage(action, { startBooking: false })}
                           onSelectProperty={(property) => sendMessage(
                             "I'd like to select this property.",
                             {
@@ -2525,7 +2509,7 @@ function App() {
                   </div>
                 </div>
               </div>
-              <div className="chat-support-cards">
+              <div className={`chat-support-cards${isFreshChat ? "" : " chat-support-cards-active"}`}>
                   <TelegramConnectionCard compact />
                   <div className="concierge-note"><div className="concierge-icon"><Sparkles size={15} /></div><div><strong>A better search, together.</strong><p>Share your budget, ideal location, and what you need in a home. HAVEN will take it from there.</p></div></div>
               </div>

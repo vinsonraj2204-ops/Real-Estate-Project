@@ -472,12 +472,22 @@ def _update_callback_delivery_state(
     if current_request_id != request_id:
         return
     sales_flow = dict(requirements.get("sales_assistant") or {})
-    if sales_flow.get("crm_sync_status") == "saved" or workflow.get("status") == "RECORDED":
+    if (
+        sales_flow.get("crm_sync_status") == "saved"
+        or workflow.get("status") in {"RECORDED", "ASSIGNED"}
+        or workflow.get("assignment_status") == "ASSIGNED"
+    ):
         return
 
-    status = "RECORDED" if delivered else "RETRY_REQUIRED"
-    workflow.update(status=status)
-    callback.update(status=status)
+    status = "PENDING_ASSIGNMENT" if delivered else "RETRY_REQUIRED"
+    workflow.update(
+        status=status,
+        assignment_status="PENDING" if delivered else "RETRY_REQUIRED",
+    )
+    callback.update(
+        status=status,
+        assignment_status="PENDING" if delivered else "RETRY_REQUIRED",
+    )
     requirements["callback_workflow"] = workflow
     requirements["callback_enquiry"] = callback
     requirements["callback_status"] = status
@@ -490,8 +500,8 @@ def _update_callback_delivery_state(
             for item in requests
         ]
     sales_flow.update(
-        status="complete" if delivered else "active",
-        step="after_callback" if delivered else "crm_retry",
+        status="active",
+        step="callback_assignment_pending" if delivered else "crm_retry",
         crm_sync_status="saved" if delivered else "failed",
     )
     requirements["sales_assistant"] = sales_flow
@@ -510,8 +520,8 @@ def _update_callback_delivery_state(
         conversation_id=record.conversation_id,
         role="model",
         content=(
-            f"{greeting}Your callback request has been received by the property team. "
-            "The call is not scheduled yet; please wait for the team to confirm availability."
+            f"{greeting}Your callback request is with the property team. "
+            "Assignment is pending; the call is not scheduled until the team confirms availability."
         ),
         external_id=receipt_external_id,
         channel=conversation.channel or "live_chat",
@@ -697,11 +707,44 @@ def get_crm_conversation_state(db: Session, conversation_id: str) -> dict:
             result.get("mode") not in {"ai", "human"}
             or not isinstance(result.get("version"), int)
             or not isinstance(result.get("waiting_for_employee"), bool)
+            or result.get("callback_assignment_status") not in {None, "ASSIGNED"}
+            or (
+                result.get("callback_assignee_name") is not None
+                and not isinstance(result.get("callback_assignee_name"), str)
+            )
         ):
             raise CRMRequestError("CRM returned an invalid control state.")
         previous_mode = conversation.ai_control_mode
         conversation.ai_control_mode = result["mode"]
         conversation.ai_control_version = result["version"]
+        if result.get("callback_assignment_status") == "ASSIGNED" and conversation.enquiry:
+            requirements = dict(conversation.enquiry.requirements or {})
+            callback_request_id = None
+            for key in ("callback_workflow", "callback_enquiry"):
+                callback = requirements.get(key)
+                if isinstance(callback, dict) and callback.get("request_id"):
+                    callback_request_id = callback.get("request_id")
+                    requirements[key] = {
+                        **callback,
+                        "status": "ASSIGNED",
+                        "assignment_status": "ASSIGNED",
+                        "assigned_employee_name": result.get("callback_assignee_name"),
+                    }
+            requirements["callback_status"] = "ASSIGNED"
+            requests = requirements.get("callback_requests")
+            if isinstance(requests, list):
+                requirements["callback_requests"] = [
+                    {
+                        **item,
+                        "status": "ASSIGNED",
+                        "assignment_status": "ASSIGNED",
+                        "assigned_employee_name": result.get("callback_assignee_name"),
+                    }
+                    if isinstance(item, dict) and item.get("request_id") == callback_request_id
+                    else item
+                    for item in requests
+                ]
+            conversation.enquiry.requirements = requirements
         db.commit()
         if (
             conversation.channel == "telegram"

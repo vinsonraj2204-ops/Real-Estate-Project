@@ -729,6 +729,41 @@ def test_control_state_lookup_does_not_mark_an_unlinked_conversation_as_linked(m
     assert conversation.crm_linked is False
 
 
+def test_control_state_syncs_callback_assignment_into_the_sales_workflow(monkeypatch, db):
+    conversation = db.get(Conversation, "integration-conversation")
+    enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == conversation.id))
+    enquiry.requirements = {
+        "callback_requested": True,
+        "callback_workflow": {
+            "request_id": "callback-1",
+            "status": "PENDING_ASSIGNMENT",
+        },
+        "callback_enquiry": {
+            "request_id": "callback-1",
+            "status": "PENDING_ASSIGNMENT",
+        },
+        "callback_requests": [{"request_id": "callback-1", "status": "PENDING_ASSIGNMENT"}],
+    }
+    db.commit()
+    monkeypatch.setattr(crm_integration, "_configuration", lambda: ("https://crm.example.com", "token"))
+    monkeypatch.setattr(crm_integration, "_request", lambda *args, **kwargs: {
+        "mode": "human",
+        "version": 3,
+        "waiting_for_employee": True,
+        "callback_assignment_status": "ASSIGNED",
+        "callback_assignee_name": "Sam",
+    })
+
+    state = crm_integration.get_crm_conversation_state(db, conversation.id)
+    db.refresh(enquiry)
+
+    assert state["mode"] == "human"
+    assert enquiry.requirements["callback_workflow"]["status"] == "ASSIGNED"
+    assert enquiry.requirements["callback_workflow"]["assigned_employee_name"] == "Sam"
+    assert enquiry.requirements["callback_enquiry"]["assignment_status"] == "ASSIGNED"
+    assert enquiry.requirements["callback_requests"][0]["status"] == "ASSIGNED"
+
+
 def test_returning_telegram_conversation_to_ai_clears_pending_flow_state(monkeypatch, db):
     conversation = db.get(Conversation, "integration-conversation")
     enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == conversation.id))
@@ -1158,6 +1193,11 @@ def test_chat_uses_the_approved_first_greeting_once(monkeypatch, db):
     )
 
     assert greeting["message"] == "Hi! Welcome to HAVEN. How can I help you today?"
+    assert greeting["followup_message"] == "May I know your name, please?"
+    assert [message["content"] for message in greeting["assistant_messages"]] == [
+        "Hi! Welcome to HAVEN. How can I help you today?",
+        "May I know your name, please?",
+    ]
     assert greeting["response_role"] == "assistant"
     assert followup["message"] == "May I know your name, please?"
 
@@ -1327,7 +1367,7 @@ def test_live_chat_handoff_confirms_only_when_crm_accepts_and_offers_phone_fallb
         assert enquiry.requirements["sales_assistant"]["step"] == "communication_selection"
 
 
-def test_frontend_greeting_is_saved_once_and_suppresses_duplicate_reply(monkeypatch, db):
+def test_frontend_greeting_is_saved_once_with_automatic_name_question(monkeypatch, db):
     from backend.app import main
 
     sync_batches = []
@@ -1350,13 +1390,14 @@ def test_frontend_greeting_is_saved_once_and_suppresses_duplicate_reply(monkeypa
         .order_by(ChatMessage.id)
     ).all()
 
-    assert result["message"] == ""
-    assert result["suppress_response"] is True
-    assert [message.role for message in conversation_messages] == ["model", "user"]
+    assert result["message"] == "May I know your name, please?"
+    assert [message.role for message in conversation_messages] == ["model", "user", "model"]
     assert conversation_messages[0].content == (
         "Hi! Welcome to HAVEN. How can I help you today?"
     )
+    assert conversation_messages[-1].content == "May I know your name, please?"
     assert len(sync_batches[0]) == 2
+    assert len(sync_batches) == 2
 
 
 def test_sales_followup_is_a_separate_persisted_assistant_turn(monkeypatch, db):
@@ -1655,6 +1696,7 @@ def test_callback_submission_waits_for_background_crm_sync(monkeypatch, db, crm_
     result = chat(payload, db)
 
     assert handoff_calls == []
+    assert result["callback_requested"] is True
     if crm_configured:
         assert sync_calls == []
         assert result["message"] == "I’m submitting your callback request to the property team."
@@ -3103,8 +3145,8 @@ def test_outbox_callback_success_is_idempotent_and_records_receipt(db, monkeypat
 
     assert record.status == "sent"
     assert requested[0][4]["timeout"] == crm_integration.OUTBOX_REQUEST_TIMEOUT_SECONDS
-    assert enquiry.requirements["callback_workflow"]["status"] == "RECORDED"
-    assert enquiry.requirements["callback_enquiry"]["status"] == "RECORDED"
+    assert enquiry.requirements["callback_workflow"]["status"] == "PENDING_ASSIGNMENT"
+    assert enquiry.requirements["callback_enquiry"]["status"] == "PENDING_ASSIGNMENT"
     assert enquiry.requirements["sales_assistant"]["crm_sync_status"] == "saved"
     receipt_id = "haven:callback:callback-request-1:received"
     assert db.scalar(select(func.count(ChatMessage.id)).where(
@@ -3116,7 +3158,7 @@ def test_outbox_callback_success_is_idempotent_and_records_receipt(db, monkeypat
         .order_by(IntegrationOutbox.id.desc())
     )
     assert receipt_outbox.payload["messages"][0]["id"] == receipt_id
-    assert receipt_outbox.payload["enquiry"]["requirements"]["callback_workflow"]["status"] == "RECORDED"
+    assert receipt_outbox.payload["enquiry"]["requirements"]["callback_workflow"]["status"] == "PENDING_ASSIGNMENT"
 
     crm_integration._send_outbox_record(db, record.id)
     assert len(requested) == 1

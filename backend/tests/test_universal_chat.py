@@ -123,7 +123,11 @@ def test_phone_call_collects_availability_and_valid_contact(monkeypatch):
     turn = universal_chat.advance_universal_chat(
         db, eq, "Phone call", "Asia/Kolkata",
     )
-    assert "preferred date and time" in turn.message
+    assert turn.message == "When would be a convenient time for our colleague to call you?"
+    assert turn.should_sync is True
+    assert eq.requirements["callback_requested"] is True
+    assert len(eq.requirements["callback_requests"]) == 1
+    request_id = eq.requirements["callback_enquiry"]["request_id"]
 
     turn = universal_chat.advance_universal_chat(
         db, eq, "Tomorrow at 3 PM", "Asia/Kolkata",
@@ -150,8 +154,36 @@ def test_phone_call_collects_availability_and_valid_contact(monkeypatch):
         db, eq, "Please retry", "Asia/Kolkata",
     )
     assert retry.should_sync is True
-    assert eq.requirements["callback_enquiry"]["request_id"] == callback["request_id"]
+    assert eq.requirements["callback_enquiry"]["request_id"] == request_id == callback["request_id"]
     assert len(eq.requirements["callback_requests"]) == 1
+
+
+def test_assigned_callback_is_not_reported_as_pending_or_confirmed():
+    db = make_db()
+    eq = enquiry(db)
+    eq.requirements = {
+        "callback_requested": True,
+        "callback_workflow": {
+            "request_id": "callback-1",
+            "status": "ASSIGNED",
+            "assigned_employee_name": "Sam",
+            "preferred_callback": {
+                "date": "2026-12-24",
+                "time": "3:00 PM",
+                "timezone": "Asia/Kolkata",
+            },
+        },
+        "universal_chat": {"state": universal_chat.PHONE_SUBMISSION},
+    }
+
+    turn = universal_chat.advance_universal_chat(
+        db, eq, "Is my callback scheduled?", "Asia/Kolkata",
+    )
+
+    assert turn.message == (
+        "Sam has been assigned to assist you. Your requested callback time is "
+        "2026-12-24 at 3:00 PM (Asia/Kolkata); it has not yet been confirmed."
+    )
 
 
 def test_live_chat_selects_handoff(monkeypatch):
@@ -171,7 +203,32 @@ def test_live_chat_selects_handoff(monkeypatch):
     )
     assert turn.should_handoff is True
     assert turn.should_sync is True
-    assert eq.requirements["live_chat_requested"] is True
+
+
+def test_returning_from_live_chat_resumes_sales_qualification(monkeypatch):
+    db = make_db()
+    eq = enquiry(db)
+    eq.customer_name = "Maya"
+    eq.requirements = {
+        "customer_name": "Maya",
+        "universal_chat": {"state": universal_chat.LIVE_CHAT_HANDOVER},
+        "live_chat_requested": True,
+    }
+    db.commit()
+    monkeypatch.setattr(
+        universal_chat,
+        "_search",
+        lambda *_args: pytest.fail("Qualification should resume before property search."),
+    )
+
+    turn = universal_chat.advance_universal_chat(
+        db, eq, "I want to buy", "Asia/Kolkata",
+    )
+
+    assert turn.message == "Sure, Maya! Which location or area are you interested in?"
+    assert eq.requirements["customer_intent"] == "BUY"
+    assert eq.requirements["universal_chat"]["state"] == universal_chat.COLLECT_LOCATION
+    assert "live_chat_requested" not in eq.requirements
 
 
 def test_direct_site_visit_does_not_enter_team_communication(monkeypatch):
@@ -287,7 +344,7 @@ def test_seller_location_and_intent_are_kept_without_property_search(monkeypatch
     assert searches == []
 
 
-def test_human_request_offers_distinct_live_chat_and_callback_actions():
+def test_human_request_offers_typed_live_chat_and_callback_choices():
     db = make_db()
     eq = enquiry(db)
     eq.customer_name = "Customer"
@@ -298,12 +355,8 @@ def test_human_request_offers_distinct_live_chat_and_callback_actions():
         db, eq, "Can I speak to someone?", "Asia/Kolkata",
     )
 
-    assert "Certainly, Customer!" in turn.message
-    assert "Live Chat with our property consultant or a Phone Call" in turn.message
-    assert [action["label"] for action in turn.actions] == [
-        "Live Chat",
-        "Phone Call",
-    ]
+    assert turn.message == universal_chat.PROPERTY_FOLLOWUP
+    assert turn.actions == []
     assert turn.should_handoff is False
 
 
@@ -332,7 +385,7 @@ def test_property_followup_actions_route_to_colleague_site_visit_and_details(mon
         db, eq, "Connect with a Colleague", "Asia/Kolkata",
     )
     assert connect.actions == universal_chat.COMMUNICATION_ACTIONS
-    assert connect.message.startswith("Certainly, Customer!")
+    assert connect.message == universal_chat.PROPERTY_FOLLOWUP
 
     visit = universal_chat.advance_universal_chat(
         db, eq, "Book a Site Visit", "Asia/Kolkata",
@@ -357,13 +410,22 @@ def test_identical_search_filters_do_not_return_duplicate_property_cards(monkeyp
         "source": "crm",
         "demo_data": False,
     }
+    listings = [
+        {
+            **listing,
+            "property_id": f"listing-{index}",
+            "property_ref": f"crm:listing-{index}",
+            "name": f"Available Apartment {index}",
+        }
+        for index in range(1, 6)
+    ]
     searches = []
     monkeypatch.setattr(
         universal_chat,
         "_search",
         lambda *_args: searches.append(True) or {
             "crm_status": "connected",
-            "properties": [listing],
+            "properties": [*listings, listings[0]],
         },
     )
     eq.requirements = {
@@ -377,7 +439,10 @@ def test_identical_search_filters_do_not_return_duplicate_property_cards(monkeyp
     first = universal_chat.advance_universal_chat(db, eq, "Buy", "Asia/Kolkata")
     repeated = universal_chat.advance_universal_chat(db, eq, "Show me those properties", "Asia/Kolkata")
 
-    assert first.properties == [listing]
+    assert first.properties == listings[:4]
+    assert len({item["property_ref"] for item in first.properties}) == 4
+    assert first.followup_message == universal_chat.PROPERTY_FOLLOWUP
+    assert first.followup_actions == []
     assert repeated.properties == []
     assert "already shared" in repeated.message
     assert len(searches) == 1
