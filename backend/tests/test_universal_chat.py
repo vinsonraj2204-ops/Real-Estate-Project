@@ -277,6 +277,25 @@ def test_colleague_acceptance_asks_for_communication_choice_once():
     assert "Would you prefer" not in selected.message
 
 
+def test_yes_after_colleague_question_asks_communication_choice():
+    db = make_db()
+    eq = enquiry(db)
+    eq.customer_name = "Bachan"
+    eq.requirements = {
+        "customer_name": "Bachan",
+        "location": "Saidapet",
+        "customer_intent": "BUY",
+        "recommended_properties": [{"property_ref": "property-1"}],
+        "universal_chat": {"state": universal_chat.SHOW_PROPERTIES},
+    }
+
+    turn = universal_chat.advance_universal_chat(db, eq, "yes", "Asia/Kolkata")
+
+    assert turn.message == universal_chat.COMMUNICATION_CHOICE_PROMPT
+    assert turn.actions == []
+    assert eq.requirements["universal_chat"]["state"] == universal_chat.SELECT_COMMUNICATION
+
+
 def test_callback_draft_reuses_details_given_together_and_rejects_bad_contacts():
     db = make_db()
     eq = enquiry(db)

@@ -892,6 +892,12 @@ def advance_universal_chat(
                 actions=COMMUNICATION_ACTIONS,
             )
 
+    if state == SHOW_PROPERTIES and _is_yes(text):
+        flow["state"] = SELECT_COMMUNICATION
+        requirements["universal_chat"] = flow
+        enquiry.requirements = requirements
+        return SalesTurn(message=COMMUNICATION_CHOICE_PROMPT)
+
     if state == SELECT_COMMUNICATION:
         if _is_live_chat(text):
             flow["state"] = LIVE_CHAT_HANDOVER

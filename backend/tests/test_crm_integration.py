@@ -3266,9 +3266,11 @@ def test_outbox_callback_failure_logs_safe_reason_and_enables_retry(db, monkeypa
         "_request",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(
             crm_integration.CRMRequestError(
-                "CRM returned HTTP 401.",
-                status=401,
-                reason_code="unauthorized",
+                "CRM returned HTTP 422.",
+                status=422,
+                upstream_message="The HAVEN callback request is missing its stable request reference.",
+                upstream_code="CALLBACK_REFERENCE_MISSING",
+                reason_code="CALLBACK_REFERENCE_MISSING",
             )
         ),
     )
@@ -3286,8 +3288,9 @@ def test_outbox_callback_failure_logs_safe_reason_and_enables_retry(db, monkeypa
     ))
     assert failure_message is not None
     assert "has not been received" in failure_message.content
-    assert "status=401" in caplog.text
-    assert "reason=unauthorized" in caplog.text
+    assert record.last_error == "CRM returned HTTP 422."
+    assert "status=422" in caplog.text
+    assert "reason=CALLBACK_REFERENCE_MISSING" in caplog.text
     assert private_phone not in caplog.text
     assert private_email not in caplog.text
     assert secret_token not in caplog.text
