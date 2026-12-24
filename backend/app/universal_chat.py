@@ -90,6 +90,10 @@ def _plain_name(text: str) -> str | None:
     return None
 
 
+def _format_customer_name(name: str) -> str:
+    return " ".join(part[:1].upper() + part[1:] for part in name.split())
+
+
 def _plain_location(text: str) -> str | None:
     location = _extract_location(text, True)
     if location:
@@ -501,6 +505,15 @@ def _advance_universal_chat_rules(
             state = COLLECT_NAME
         flow["state"] = state
         requirements.pop("live_chat_requested", None)
+    sales_assistant = requirements.get("sales_assistant") or {}
+    if (
+        state not in {GREETING, COLLECT_NAME}
+        and not requirements.get("customer_name")
+        and isinstance(sales_assistant, dict)
+        and sales_assistant.get("step") == "name"
+    ):
+        state = COLLECT_NAME
+        flow["state"] = state
 
     if selected_property_ref:
         requirements["selected_property_ref"] = selected_property_ref
@@ -617,6 +630,13 @@ def _advance_universal_chat_rules(
                 message="Your callback request is being submitted. I’ll update you when the property team receives it."
             )
 
+    awaiting_name = state in {GREETING, COLLECT_NAME}
+    name = _plain_name(text) if awaiting_name else _extract_name(text, False)
+    if name:
+        name = _format_customer_name(name)
+        requirements["customer_name"] = name
+        enquiry.customer_name = name
+
     intent, customer_type, transaction_type = _intent_from_text(text)
     if intent:
         requirements["customer_intent"] = intent
@@ -628,6 +648,7 @@ def _advance_universal_chat_rules(
         location is None
         and state == COLLECT_LOCATION
         and intent is None
+        and not name
         and not re.search(
             r"\b(?:want|need|looking|searching|find|buy|buying|sell|selling|rent|rental|renting|lease|"
             r"property|properties|home|house|apartment|flat|villa|plot|land|commercial|bhk|budget)\b",
@@ -665,13 +686,6 @@ def _advance_universal_chat_rules(
         requirements.pop("bhk", None)
     if preferences.get("budget_flexible"):
         requirements.pop("budget", None)
-
-    name = _plain_name(text) if state in {GREETING, COLLECT_NAME} else _extract_name(text, False)
-    if name is None and state in {GREETING, COLLECT_NAME}:
-        name = _plain_name(text)
-    if name:
-        requirements["customer_name"] = name
-        enquiry.customer_name = name
 
     if _is_greeting(text):
         if state == GREETING:
@@ -805,11 +819,7 @@ def _advance_universal_chat_rules(
         )
 
     if state == COLLECT_NAME:
-        name = _plain_name(text)
-        if name:
-            requirements["customer_name"] = name
-            enquiry.customer_name = name
-        else:
+        if not name:
             requirements["universal_chat"] = flow
             requirements["sales_assistant"] = {
                 **dict(requirements.get("sales_assistant") or {}),

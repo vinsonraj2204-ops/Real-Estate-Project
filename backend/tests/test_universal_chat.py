@@ -47,6 +47,141 @@ def test_porur_location_only_asks_name_before_search(monkeypatch):
     assert called == []
 
 
+@pytest.mark.parametrize(
+    "reply",
+    ["I am sakthi", "I'm Sakthi", "My name is Sakthi", "Sakthi"],
+)
+def test_name_reply_is_not_misclassified_as_location(reply, monkeypatch):
+    db = make_db()
+    eq = enquiry(db)
+    eq.requirements = {"universal_chat": {"state": universal_chat.COLLECT_NAME}}
+    monkeypatch.setattr(
+        universal_chat,
+        "_search",
+        lambda *_args: pytest.fail("Property search must wait for intent and location."),
+    )
+
+    turn = universal_chat.advance_universal_chat(db, eq, reply, "Asia/Kolkata")
+
+    assert turn.message == (
+        "Nice to meet you, Sakthi! Are you looking to buy, sell, or rent a property?"
+    )
+    assert eq.customer_name == "Sakthi"
+    assert eq.requirements["customer_name"] == "Sakthi"
+    assert "location" not in eq.requirements
+    assert eq.requirements["universal_chat"]["state"] == universal_chat.IDENTIFY_INTENT
+
+
+def test_name_reply_does_not_become_a_location_when_sales_step_state_is_out_of_sync(monkeypatch):
+    db = make_db()
+    eq = enquiry(db)
+    eq.requirements = {
+        "customer_intent": "BUY",
+        "universal_chat": {"state": universal_chat.COLLECT_LOCATION},
+        "sales_assistant": {"step": "name"},
+    }
+    monkeypatch.setattr(
+        universal_chat,
+        "_search",
+        lambda *_args: pytest.fail("An unprovided location must not trigger property search."),
+    )
+
+    turn = universal_chat.advance_universal_chat(db, eq, "I am sakthi", "Asia/Kolkata")
+
+    assert turn.message == "Sure, Sakthi! Which location or area are you interested in?"
+    assert eq.customer_name == "Sakthi"
+    assert "location" not in eq.requirements
+    assert eq.requirements["universal_chat"]["state"] == universal_chat.COLLECT_LOCATION
+
+
+@pytest.mark.parametrize(
+    ("reply", "intent"),
+    [
+        ("I want to buy", "BUY"),
+        ("I want to sell", "SELL"),
+        ("I want to rent", "RENT"),
+    ],
+)
+def test_buy_sell_rent_answers_advance_to_missing_location(reply, intent, monkeypatch):
+    db = make_db()
+    eq = enquiry(db)
+    eq.customer_name = "Sakthi"
+    eq.requirements = {
+        "customer_name": "Sakthi",
+        "universal_chat": {"state": universal_chat.IDENTIFY_INTENT},
+    }
+    monkeypatch.setattr(
+        universal_chat,
+        "_search",
+        lambda *_args: pytest.fail("Property search must wait for a location."),
+    )
+
+    turn = universal_chat.advance_universal_chat(db, eq, reply, "Asia/Kolkata")
+
+    assert turn.message == "Sure, Sakthi! Which location or area are you interested in?"
+    assert eq.requirements["customer_intent"] == intent
+    assert "location" not in eq.requirements
+    assert eq.requirements["universal_chat"]["state"] == universal_chat.COLLECT_LOCATION
+
+
+def test_location_reply_advances_to_missing_intent_without_search(monkeypatch):
+    db = make_db()
+    eq = enquiry(db)
+    eq.customer_name = "Sakthi"
+    eq.requirements = {
+        "customer_name": "Sakthi",
+        "universal_chat": {"state": universal_chat.COLLECT_LOCATION},
+    }
+    monkeypatch.setattr(
+        universal_chat,
+        "_search",
+        lambda *_args: pytest.fail("Property search must wait for an intent."),
+    )
+
+    turn = universal_chat.advance_universal_chat(db, eq, "Porur", "Asia/Kolkata")
+
+    assert turn.message == (
+        "Nice to meet you, Sakthi! Are you looking to buy, sell or rent in Porur?"
+    )
+    assert eq.requirements["location"] == "Porur"
+
+
+def test_combined_name_intent_and_location_are_saved_before_search(monkeypatch):
+    db = make_db()
+    eq = enquiry(db)
+    eq.requirements = {"universal_chat": {"state": universal_chat.COLLECT_NAME}}
+    searches = []
+    listing = {
+        "property_id": "porur-1",
+        "property_ref": "crm:porur-1",
+        "name": "Porur Home",
+        "location": "Porur",
+        "source": "crm",
+        "demo_data": False,
+    }
+
+    def fake_search(_db, requirements):
+        searches.append(dict(requirements))
+        return {"crm_status": "connected", "properties": [listing]}
+
+    monkeypatch.setattr(universal_chat, "_search", fake_search)
+
+    turn = universal_chat.advance_universal_chat(
+        db,
+        eq,
+        "I am Sakthi, looking to buy in Porur",
+        "Asia/Kolkata",
+    )
+
+    assert turn.properties == [listing]
+    assert turn.followup_message == universal_chat.PROPERTY_FOLLOWUP
+    assert eq.requirements["customer_name"] == "Sakthi"
+    assert eq.requirements["customer_intent"] == "BUY"
+    assert eq.requirements["location"] == "Porur"
+    assert searches[0]["location"] == "Porur"
+    assert searches[0]["transaction_type"] == "sale"
+
+
 def test_natural_buy_flow_extracts_all_initial_facts(monkeypatch):
     db = make_db()
     listing = {

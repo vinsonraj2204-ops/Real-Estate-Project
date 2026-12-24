@@ -1248,6 +1248,43 @@ def test_chat_uses_the_approved_first_greeting_once(monkeypatch, db):
     assert followup["message"] == "May I know your name, please?"
 
 
+def test_chat_name_reply_uses_the_persisted_name_step_and_session(monkeypatch, db):
+    from backend.app import main
+
+    monkeypatch.setattr(main, "queue_conversation_sync", lambda *_args: 1)
+    monkeypatch.setattr(
+        main,
+        "get_crm_conversation_state",
+        lambda *_args: {"mode": "ai", "version": 1, "waiting_for_employee": False},
+    )
+    monkeypatch.setattr(
+        main,
+        "generate_response",
+        lambda *_args: pytest.fail("The deterministic qualification flow must handle name replies."),
+    )
+
+    greeting = chat(ChatRequest(message="Hi"), db)
+    db.expire_all()
+    name_turn = chat(
+        ChatRequest(
+            conversation_id=greeting["conversation_id"],
+            customer_session_token=greeting["customer_session_token"],
+            message="I am sakthi",
+        ),
+        db,
+    )
+    saved_enquiry = db.scalar(
+        select(Enquiry).where(Enquiry.conversation_id == greeting["conversation_id"])
+    )
+
+    assert name_turn["message"] == (
+        "Nice to meet you, Sakthi! Are you looking to buy, sell, or rent a property?"
+    )
+    assert saved_enquiry.customer_name == "Sakthi"
+    assert saved_enquiry.requirements["universal_chat"]["state"] == "IDENTIFY_INTENT"
+    assert "location" not in saved_enquiry.requirements
+
+
 def test_chat_routes_property_location_wording_to_persisted_sales_workflow(monkeypatch, db):
     from backend.app import main
     from backend.app import universal_chat
