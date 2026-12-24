@@ -27,11 +27,12 @@ import {
 } from "lucide-react";
 
 const configuredApiBase = import.meta.env.VITE_API_URL?.trim();
+const defaultProductionApiBase = "https://real-estate-project-o8ib.onrender.com";
 const API_BASE = configuredApiBase
   ? configuredApiBase.replace(/\/+$/, "")
   : import.meta.env.DEV
     ? "http://localhost:8000"
-    : "";
+    : defaultProductionApiBase;
 const BOOKING_ORGANIZATION_ID = import.meta.env.VITE_PUBLIC_ORGANIZATION_ID?.trim() || "";
 const CHATBOT_NAME = "HAVEN";
 const CHAT_WELCOME_MESSAGE = "Hi! Welcome to HAVEN. How can I help you today?";
