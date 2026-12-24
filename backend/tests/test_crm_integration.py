@@ -1876,6 +1876,58 @@ def test_telegram_name_message_gets_ai_reply_without_account_link(monkeypatch, d
     ).one()
 
 
+@pytest.mark.parametrize(
+    ("reply", "expected_name"),
+    [
+        ("Vinod", "Vinod"),
+        ("I am sakthi", "Sakthi"),
+        ("I'm Sakthi", "Sakthi"),
+        ("My name is Sakthi", "Sakthi"),
+        ("Sakthi", "Sakthi"),
+    ],
+)
+def test_telegram_start_persists_name_step_for_name_reply(monkeypatch, db, reply, expected_name):
+    integration_token = "test-channel-integration-token-1234567890"
+    monkeypatch.setenv("CRM_INTEGRATION_TOKEN", integration_token)
+    monkeypatch.setattr("backend.app.main.queue_conversation_sync", lambda *_args: 1)
+    monkeypatch.setattr(
+        "backend.app.main.get_crm_conversation_state",
+        lambda *_args: {"mode": "ai", "version": 1, "waiting_for_employee": False},
+    )
+    monkeypatch.setattr(
+        "backend.app.main.generate_response",
+        lambda *_args: pytest.fail("The saved Telegram name step must use the sales workflow."),
+    )
+
+    def deliver(message_id, message):
+        return inbound_channel_message(
+            "telegram",
+            ChannelInboundRequest(
+                external_id="telegram-start-name-chat",
+                external_update_id=f"update-{message_id}",
+                message_id=message_id,
+                message=message,
+            ),
+            f"Bearer {integration_token}",
+            db,
+        )
+
+    start = deliver("start", "/start")
+    db.expire_all()
+    name_turn = deliver("name", reply)
+
+    saved_enquiry = db.scalar(
+        select(Enquiry).where(Enquiry.conversation_id == start["conversation_id"])
+    )
+    assert "May I know your name, please?" in start["message"]
+    assert name_turn["message"] == (
+        f"Nice to meet you, {expected_name}! Are you looking to buy, sell, or rent a property?"
+    )
+    assert saved_enquiry.customer_name == expected_name
+    assert saved_enquiry.requirements["universal_chat"]["state"] == "IDENTIFY_INTENT"
+    assert "location" not in saved_enquiry.requirements
+
+
 def test_telegram_lead_lookup_verifies_phone_before_showing_scoped_visit_details(monkeypatch, db):
     integration_token = "test-channel-integration-token-1234567890"
     captured_conversations = []

@@ -1673,6 +1673,12 @@ def _handle_telegram_flow(
         if isinstance(flow, dict) and flow.get("type") == "my_bookings_verification":
             _set_telegram_flow(enquiry, None)
             db.commit()
+        requirements = dict(enquiry.requirements or {})
+        universal_flow = dict(requirements.get("universal_chat") or {})
+        universal_flow["state"] = COLLECT_NAME
+        requirements["universal_chat"] = universal_flow
+        enquiry.requirements = requirements
+        db.commit()
         return (
             "Hi! Welcome to HAVEN. How can I help you today?\n\n"
             "May I know your name, please?",
