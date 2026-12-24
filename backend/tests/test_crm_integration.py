@@ -751,6 +751,7 @@ def test_control_state_syncs_callback_assignment_into_the_sales_workflow(monkeyp
         "version": 3,
         "waiting_for_employee": True,
         "callback_assignment_status": "ASSIGNED",
+        "callback_assignee_id": "employee-1",
         "callback_assignee_name": "Sam",
     })
 
@@ -760,8 +761,53 @@ def test_control_state_syncs_callback_assignment_into_the_sales_workflow(monkeyp
     assert state["mode"] == "human"
     assert enquiry.requirements["callback_workflow"]["status"] == "ASSIGNED"
     assert enquiry.requirements["callback_workflow"]["assigned_employee_name"] == "Sam"
+    assert enquiry.requirements["callback_workflow"]["assigned_employee_id"] == "employee-1"
     assert enquiry.requirements["callback_enquiry"]["assignment_status"] == "ASSIGNED"
     assert enquiry.requirements["callback_requests"][0]["status"] == "ASSIGNED"
+
+
+def test_control_state_syncs_callback_confirmation_into_the_sales_workflow(monkeypatch, db):
+    conversation = db.get(Conversation, "integration-conversation")
+    enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == conversation.id))
+    enquiry.requirements = {
+        "callback_requested": True,
+        "callback_workflow": {
+            "request_id": "callback-1",
+            "state": "employee_assigned",
+            "status": "ASSIGNED",
+            "assigned_employee_id": "employee-1",
+        },
+        "callback_enquiry": {
+            "request_id": "callback-1",
+            "status": "ASSIGNED",
+        },
+        "callback_requests": [{"request_id": "callback-1", "status": "ASSIGNED"}],
+    }
+    db.commit()
+    monkeypatch.setattr(crm_integration, "_configuration", lambda: ("https://crm.example.com", "token"))
+    monkeypatch.setattr(crm_integration, "_request", lambda *args, **kwargs: {
+        "mode": "human",
+        "version": 4,
+        "waiting_for_employee": False,
+        "callback_assignment_status": "ASSIGNED",
+        "callback_assignee_id": "employee-1",
+        "callback_assignee_name": "Sam",
+        "callback_confirmed_at": "2026-12-24T05:30:00Z",
+        "requested_callback_date": "2026-12-26",
+        "requested_callback_time": "11:00",
+        "requested_callback_timezone": "Asia/Kolkata",
+    })
+
+    crm_integration.get_crm_conversation_state(db, conversation.id)
+    db.refresh(enquiry)
+
+    assert enquiry.requirements["callback_workflow"]["state"] == "callback_confirmed"
+    assert enquiry.requirements["callback_workflow"]["status"] == "CONFIRMED"
+    assert enquiry.requirements["callback_workflow"]["confirmed_callback"] == {
+        "date": "2026-12-26",
+        "time": "11:00",
+        "timezone": "Asia/Kolkata",
+    }
 
 
 def test_returning_telegram_conversation_to_ai_clears_pending_flow_state(monkeypatch, db):
@@ -3092,6 +3138,10 @@ def test_outbox_callback_success_is_idempotent_and_records_receipt(db, monkeypat
     enquiry.requirements = {
         "callback_requested": True,
         "callback_status": "SUBMITTING",
+        "preferred_callback_date": "2026-12-26",
+        "preferred_callback_time": "11:00",
+        "preferred_callback_at": "2026-12-26T05:30:00+00:00",
+        "preferred_callback_timezone": "Asia/Kolkata",
         "callback_workflow": {
             "request_id": "callback-request-1",
             "status": "SUBMITTING",
@@ -3146,9 +3196,21 @@ def test_outbox_callback_success_is_idempotent_and_records_receipt(db, monkeypat
     assert record.status == "sent"
     assert requested[0][4]["timeout"] == crm_integration.OUTBOX_REQUEST_TIMEOUT_SECONDS
     assert enquiry.requirements["callback_workflow"]["status"] == "PENDING_ASSIGNMENT"
+    assert enquiry.requirements["callback_workflow"]["state"] == "awaiting_employee_assignment"
+    assert enquiry.requirements["callback_workflow"]["state_history"][-2:] == [
+        "callback_submitted",
+        "awaiting_employee_assignment",
+    ]
     assert enquiry.requirements["callback_enquiry"]["status"] == "PENDING_ASSIGNMENT"
     assert enquiry.requirements["sales_assistant"]["crm_sync_status"] == "saved"
     receipt_id = "haven:callback:callback-request-1:received"
+    receipt = db.scalar(select(ChatMessage).where(ChatMessage.external_id == receipt_id))
+    assert receipt.content == (
+        "Thank you, Test Customer! Your callback request has been successfully submitted to our "
+        "property team.\n\nWe have received your preferred callback date and time, phone number "
+        "and email address. Your request is now awaiting employee assignment and callback "
+        "confirmation. We will update you once a colleague is assigned."
+    )
     assert db.scalar(select(func.count(ChatMessage.id)).where(
         ChatMessage.external_id == receipt_id,
     )) == 1
@@ -3218,6 +3280,12 @@ def test_outbox_callback_failure_logs_safe_reason_and_enables_retry(db, monkeypa
     assert record.status == "failed"
     assert enquiry.requirements["callback_workflow"]["status"] == "RETRY_REQUIRED"
     assert enquiry.requirements["sales_assistant"]["crm_sync_status"] == "failed"
+    assert enquiry.requirements["callback_workflow"]["state"] == "submitting_callback"
+    failure_message = db.scalar(select(ChatMessage).where(
+        ChatMessage.external_id == "haven:callback:callback-request-2:submission-failed",
+    ))
+    assert failure_message is not None
+    assert "has not been received" in failure_message.content
     assert "status=401" in caplog.text
     assert "reason=unauthorized" in caplog.text
     assert private_phone not in caplog.text

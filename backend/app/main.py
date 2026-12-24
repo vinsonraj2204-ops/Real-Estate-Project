@@ -2638,6 +2638,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                     _set_sales_communication_state(flow, "PHONE_CALLBACK_SUBMISSION")
                     if requirements.get("callback_requested"):
                         callback_workflow = dict(requirements.get("callback_workflow") or {})
+                        callback_workflow["state"] = "submitting_callback"
                         callback_workflow["status"] = "RETRY_REQUIRED"
                         requirements["callback_workflow"] = callback_workflow
                         callback_enquiry = dict(requirements.get("callback_enquiry") or {})
@@ -2652,6 +2653,7 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                                 else item
                                 for item in callback_requests
                             ]
+                        requirements["callback_status"] = "RETRY_REQUIRED"
                     sales_turn.message = (
                         "I’ve kept your enquiry details in this conversation, but the property team "
                         "has not confirmed receipt. Please retry; I won’t mark it as "
@@ -2696,6 +2698,14 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                 requirements["sales_assistant"] = flow
                 if callback_requested and not sales_turn.should_handoff:
                     callback_workflow = dict(requirements.get("callback_workflow") or {})
+                    callback_history = callback_workflow.get("state_history")
+                    if not isinstance(callback_history, list):
+                        callback_history = []
+                    for callback_state in ("callback_submitted", "awaiting_employee_assignment"):
+                        if not callback_history or callback_history[-1] != callback_state:
+                            callback_history.append(callback_state)
+                    callback_workflow["state_history"] = callback_history[-12:]
+                    callback_workflow["state"] = "awaiting_employee_assignment"
                     callback_workflow["status"] = "PENDING_ASSIGNMENT"
                     callback_workflow["assignment_status"] = "PENDING"
                     requirements["callback_workflow"] = callback_workflow
@@ -2717,9 +2727,13 @@ def chat(payload: ChatRequest, db: Session = Depends(get_db)) -> dict:
                 enquiry.lead_status = "New"
                 crm_sync_status = "saved"
                 if callback_requested and not sales_turn.should_handoff:
+                    customer_name = enquiry.customer_name or "there"
                     sales_turn.message = (
-                        "Your callback request is with the property team. Assignment is pending. "
-                        "The call is not scheduled until the team confirms availability."
+                        f"Thank you, {customer_name}! Your callback request has been successfully "
+                        "submitted to our property team.\n\nWe have received your preferred callback "
+                        "date and time, phone number and email address. Your request is now awaiting "
+                        "employee assignment and callback confirmation. We will update you once a "
+                        "colleague is assigned."
                     )
                 elif not sales_turn.should_handoff:
                     customer_name = enquiry.customer_name or "Thank you"
@@ -3780,6 +3794,7 @@ def poll_customer_chat_messages(
         )
     if conversation.crm_linked:
         _import_employee_history(db, conversation.id)
+        get_crm_conversation_state(db, conversation.id)
 
     employee_messages = db.scalars(
         select(ChatMessage)

@@ -171,18 +171,23 @@ def _selected_property(requirements: dict[str, Any], property_ref: str | None) -
     return None
 
 
+def _transition_callback_state(workflow: dict[str, Any], state: str) -> None:
+    history = workflow.get("state_history")
+    if not isinstance(history, list):
+        history = []
+    if not history or history[-1] != state:
+        history.append(state)
+    workflow["state"] = state
+    workflow["state_history"] = history[-12:]
+
+
 def _prepare_callback_request(
     enquiry: Enquiry,
     requirements: dict[str, Any],
     timezone_name: str,
 ) -> None:
     workflow = dict(requirements.get("callback_workflow") or {})
-    existing_callback = dict(requirements.get("callback_enquiry") or {})
-    request_id = (
-        workflow.get("request_id")
-        or existing_callback.get("request_id")
-        or str(uuid4())
-    )
+    request_id = workflow.get("request_id") or str(uuid4())
     requirements["preferred_callback_timezone"] = (
         requirements.get("preferred_callback_timezone") or timezone_name
     )
@@ -196,8 +201,10 @@ def _prepare_callback_request(
         "communication_type": "phone_call",
         "request_status": "pending_callback",
     })
+    _transition_callback_state(workflow, "submitting_callback")
     requirements["callback_workflow"] = workflow
     requirements["callback_status"] = "SUBMITTING"
+    requirements["callback_requested"] = True
     requirements["communication_type"] = "phone_call"
     sales_flow = dict(requirements.get("sales_assistant") or {})
     sales_flow.update(
@@ -212,6 +219,189 @@ def _prepare_callback_request(
         "request_status": "pending_callback",
     })
     _store_callback_enquiry(requirements, callback)
+
+
+def _begin_callback_draft(
+    requirements: dict[str, Any],
+    flow: dict[str, Any],
+    timezone_name: str,
+) -> None:
+    previous = dict(requirements.get("callback_workflow") or {})
+    if previous.get("state") not in {
+        "awaiting_callback_datetime",
+        "awaiting_callback_phone",
+        "awaiting_callback_email",
+        "awaiting_callback_name",
+        "submitting_callback",
+    }:
+        previous = {}
+    previous.update({
+        "request_id": previous.get("request_id") or str(uuid4()),
+        "status": "COLLECTING",
+        "communication_type": "phone_call",
+        "timezone": requirements.get("preferred_callback_timezone") or timezone_name,
+    })
+    _transition_callback_state(previous, "awaiting_callback_datetime")
+    requirements["callback_workflow"] = previous
+    requirements["callback_status"] = "COLLECTING"
+    requirements["communication_type"] = "phone_call"
+    requirements.pop("callback_requested", None)
+    flow["state"] = PHONE_AVAILABILITY
+    flow["communication"] = "PHONE_CALL"
+    requirements["universal_chat"] = flow
+
+
+def _valid_callback_phone(value: Any) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"\+91[6-9]\d{9}", value))
+
+
+def _valid_callback_email(value: Any) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(
+        r"[^@\s]+@[^@\s]+\.[^@\s]+",
+        value,
+    ))
+
+
+def _collect_callback_draft(
+    enquiry: Enquiry,
+    requirements: dict[str, Any],
+    flow: dict[str, Any],
+    text: str,
+    timezone_name: str,
+    *,
+    now: datetime | None,
+) -> SalesTurn:
+    workflow = dict(requirements.get("callback_workflow") or {})
+    state = workflow.get("state") or "awaiting_callback_datetime"
+    if not workflow.get("request_id"):
+        workflow["request_id"] = str(uuid4())
+    requirements["communication_type"] = "phone_call"
+    requirements["preferred_callback_timezone"] = (
+        requirements.get("preferred_callback_timezone")
+        or workflow.get("timezone")
+        or timezone_name
+    )
+
+    if enquiry.phone and "phone" not in requirements:
+        requirements["phone"] = enquiry.phone
+    if enquiry.email and "email" not in requirements:
+        requirements["email"] = enquiry.email
+
+    if state == "awaiting_callback_name":
+        name = _plain_name(text)
+        if not name:
+            return SalesTurn(message="May I have your name, please?")
+        requirements["customer_name"] = name
+        enquiry.customer_name = name
+
+    contact = _extract_contact(
+        text,
+        awaiting_phone=not _valid_callback_phone(requirements.get("phone")),
+        awaiting_email=False,
+    )
+    if contact.get("phone"):
+        requirements["phone"] = contact["phone"]
+        enquiry.phone = contact["phone"]
+    if contact.get("email"):
+        requirements["email"] = contact["email"]
+        enquiry.email = contact["email"]
+    if _valid_callback_phone(requirements.get("phone")):
+        enquiry.phone = requirements["phone"]
+    if _valid_callback_email(requirements.get("email")):
+        enquiry.email = requirements["email"]
+
+    parsed = parse_callback_window(
+        text,
+        requirements["preferred_callback_timezone"],
+        existing_date=requirements.get("preferred_callback_date"),
+        existing_time=requirements.get("preferred_callback_time"),
+        now=now,
+    )
+    if parsed.get("date"):
+        requirements["preferred_callback_date"] = parsed["date"]
+    if parsed.get("time"):
+        requirements["preferred_callback_time"] = parsed["time"]
+    if parsed.get("at"):
+        requirements["preferred_callback_at"] = parsed["at"]
+
+    if parsed.get("clarification"):
+        workflow.update(
+            status="COLLECTING",
+            preferred_callback_date=requirements.get("preferred_callback_date"),
+            preferred_callback_time=requirements.get("preferred_callback_time"),
+            timezone=requirements["preferred_callback_timezone"],
+        )
+        _transition_callback_state(workflow, "awaiting_callback_datetime")
+        requirements["callback_workflow"] = workflow
+        flow["state"] = PHONE_AVAILABILITY
+        requirements["universal_chat"] = flow
+        enquiry.requirements = requirements
+        if not requirements.get("preferred_callback_date") and not requirements.get("preferred_callback_time"):
+            message = (
+                "When would be a convenient date and time for our colleague to call you?"
+                if state == "awaiting_callback_datetime"
+                else parsed["clarification"]
+            )
+        else:
+            message = parsed["clarification"]
+        return SalesTurn(message=message)
+
+    callback_at = requirements.get("preferred_callback_at")
+    if not callback_at or not requirements.get("preferred_callback_date") or not requirements.get("preferred_callback_time"):
+        workflow.update(status="COLLECTING")
+        _transition_callback_state(workflow, "awaiting_callback_datetime")
+        requirements["callback_workflow"] = workflow
+        flow["state"] = PHONE_AVAILABILITY
+        requirements["universal_chat"] = flow
+        enquiry.requirements = requirements
+        return SalesTurn(
+            message="When would be a convenient date and time for our colleague to call you?"
+        )
+
+    phone_valid = _valid_callback_phone(requirements.get("phone"))
+    email_valid = _valid_callback_email(requirements.get("email"))
+    if not phone_valid:
+        workflow.update(status="COLLECTING")
+        _transition_callback_state(workflow, "awaiting_callback_phone")
+        requirements["callback_workflow"] = workflow
+        flow["state"] = PHONE_CONTACT
+        requirements["universal_chat"] = flow
+        enquiry.requirements = requirements
+        if state == "awaiting_callback_phone" and text.strip() and contact.get("phone_invalid"):
+            return SalesTurn(message="Please provide a valid phone number.")
+        return SalesTurn(message="Thank you. May I have your phone number, please?")
+    if not email_valid:
+        workflow.update(status="COLLECTING")
+        _transition_callback_state(workflow, "awaiting_callback_email")
+        requirements["callback_workflow"] = workflow
+        flow["state"] = PHONE_CONTACT
+        requirements["universal_chat"] = flow
+        enquiry.requirements = requirements
+        if state == "awaiting_callback_email" and text.strip() and not contact.get("email"):
+            return SalesTurn(message="Please provide a valid email address.")
+        return SalesTurn(message="May I have your email address, please?")
+
+    customer_name = (enquiry.customer_name or requirements.get("customer_name") or "").strip()
+    if not customer_name:
+        workflow.update(status="COLLECTING")
+        _transition_callback_state(workflow, "awaiting_callback_name")
+        requirements["callback_workflow"] = workflow
+        flow["state"] = PHONE_CONTACT
+        requirements["universal_chat"] = flow
+        enquiry.requirements = requirements
+        return SalesTurn(message="May I have your name, please?")
+
+    _prepare_callback_request(enquiry, requirements, timezone_name)
+    workflow = dict(requirements.get("callback_workflow") or {})
+    _transition_callback_state(workflow, "submitting_callback")
+    requirements["callback_workflow"] = workflow
+    flow["state"] = PHONE_SUBMISSION
+    requirements["universal_chat"] = flow
+    enquiry.requirements = requirements
+    return SalesTurn(
+        message="I’m submitting your callback request to the property team.",
+        should_sync=True,
+    )
 
 
 def _is_greeting(text: str) -> bool:
@@ -315,31 +505,54 @@ def advance_universal_chat(
     if enquiry.email:
         requirements["email"] = enquiry.email
 
-    callback_ready = (
-        flow.get("state") == PHONE_SUBMISSION
-        or requirements.get("callback_status") == "READY_TO_SUBMIT"
-    )
     callback_workflow = dict(requirements.get("callback_workflow") or {})
-    if (
-        flow.get("state") == PHONE_SUBMISSION
-        and callback_workflow.get("status") == "PENDING_ASSIGNMENT"
-    ):
-        return SalesTurn(
-            "Your callback request is recorded, and assignment to a colleague is pending."
+    callback_state = callback_workflow.get("state")
+    if callback_state in {
+        "awaiting_callback_datetime",
+        "awaiting_callback_phone",
+        "awaiting_callback_email",
+        "awaiting_callback_name",
+    } or flow.get("state") in {PHONE_AVAILABILITY, PHONE_CONTACT}:
+        if callback_state not in {
+            "awaiting_callback_datetime",
+            "awaiting_callback_phone",
+            "awaiting_callback_email",
+            "awaiting_callback_name",
+        }:
+            _begin_callback_draft(requirements, flow, timezone_name)
+        return _collect_callback_draft(
+            enquiry,
+            requirements,
+            flow,
+            text,
+            timezone_name,
+            now=now,
         )
+
     if requirements.get("callback_requested"):
-        old_sales_flow = dict(requirements.get("sales_assistant") or {})
-        callback_status = callback_workflow
-        if callback_status.get("status") == "ASSIGNED":
-            employee_name = callback_status.get("assigned_employee_name")
-            preferred = callback_status.get("preferred_callback") or {}
+        callback_status = callback_workflow.get("status")
+        if (
+            callback_status is None
+            and _valid_callback_phone(requirements.get("phone") or enquiry.phone)
+            and _valid_callback_email(requirements.get("email") or enquiry.email)
+            and requirements.get("preferred_callback_date")
+            and requirements.get("preferred_callback_time")
+            and requirements.get("preferred_callback_at")
+            and (enquiry.customer_name or requirements.get("customer_name"))
+        ):
+            _prepare_callback_request(enquiry, requirements, timezone_name)
+            flow["state"] = PHONE_SUBMISSION
+            requirements["universal_chat"] = flow
+            enquiry.requirements = requirements
+            return SalesTurn(
+                message="I’m submitting your callback request to the property team.",
+                should_sync=True,
+            )
+        if callback_status == "ASSIGNED":
+            employee_name = callback_workflow.get("assigned_employee_name")
+            preferred = callback_workflow.get("preferred_callback") or {}
             callback_date = preferred.get("date") or requirements.get("preferred_callback_date")
             callback_time = preferred.get("time") or requirements.get("preferred_callback_time")
-            timezone_name = (
-                preferred.get("timezone")
-                or requirements.get("preferred_callback_timezone")
-                or "Asia/Kolkata"
-            )
             assigned_to = (
                 f"{employee_name} has been assigned to assist you."
                 if employee_name
@@ -348,29 +561,36 @@ def advance_universal_chat(
             if callback_date and callback_time:
                 assigned_to += (
                     f" Your requested callback time is {callback_date} at {callback_time} "
-                    f"({timezone_name}); it has not yet been confirmed."
+                    f"({preferred.get('timezone') or requirements.get('preferred_callback_timezone') or 'Asia/Kolkata'}); "
+                    "it has not yet been confirmed."
                 )
             return SalesTurn(message=assigned_to)
-        if (
-            callback_status.get("status") == "RECORDED"
-            or requirements.get("callback_status") == "RECORDED"
-            or old_sales_flow.get("crm_sync_status") == "saved"
-        ):
-            return SalesTurn(message="Your callback request is already recorded.")
-        compatibility_callback = old_sales_flow.get("step") in {"complete", "crm_retry"}
-        if (
-            old_sales_flow.get("crm_sync_status") != "saved"
-            and (callback_ready or compatibility_callback)
+        if callback_state == "callback_confirmed" or callback_status == "CONFIRMED":
+            return SalesTurn(message="Your colleague has confirmed the callback time.")
+        if callback_status in {"PENDING_ASSIGNMENT", "RECORDED"}:
+            return SalesTurn(
+                message=(
+                    "Your callback request has been submitted and is awaiting employee assignment "
+                    "and callback confirmation."
+                )
+            )
+        if callback_status == "RETRY_REQUIRED" and re.search(
+            r"\b(?:retry|try again|resubmit)\b",
+            text,
+            re.IGNORECASE,
         ):
             _prepare_callback_request(enquiry, requirements, timezone_name)
-            old_sales_flow["crm_sync_status"] = "pending"
-            requirements["sales_assistant"] = old_sales_flow
+            requirements["callback_workflow"]["state"] = "submitting_callback"
             flow["state"] = PHONE_SUBMISSION
             requirements["universal_chat"] = flow
             enquiry.requirements = requirements
             return SalesTurn(
-                message="I’m submitting your callback request to the property team.",
+                message="I’m retrying your callback request submission.",
                 should_sync=True,
+            )
+        if callback_status in {"SUBMITTING", "RETRY_REQUIRED"}:
+            return SalesTurn(
+                message="Your callback request is being submitted. I’ll update you when the property team receives it."
             )
 
     intent, customer_type, transaction_type = _intent_from_text(text)
@@ -518,83 +738,15 @@ def advance_universal_chat(
         )
 
     if _is_phone_call(text) or re.search(r"\bphone\b", text, re.IGNORECASE):
-        flow["state"] = PHONE_AVAILABILITY
-        flow["communication"] = "PHONE_CALL"
-        requirements["communication_type"] = "phone_call"
-        requirements["callback_requested"] = True
-        requirements["universal_chat"] = flow
+        _begin_callback_draft(requirements, flow, timezone_name)
         enquiry.requirements = requirements
-        _prepare_callback_request(enquiry, requirements, timezone_name)
-        callback_window = parse_callback_window(
+        return _collect_callback_draft(
+            enquiry,
+            requirements,
+            flow,
             text,
             timezone_name,
             now=now,
-        )
-        if callback_window.get("date"):
-            requirements["preferred_callback_date"] = callback_window["date"]
-        if callback_window.get("time"):
-            requirements["preferred_callback_time"] = callback_window["time"]
-        if callback_window.get("at"):
-            requirements["preferred_callback_at"] = callback_window["at"]
-        contact = _extract_contact(
-            text,
-            awaiting_phone=not requirements.get("phone"),
-            awaiting_email=not requirements.get("email"),
-        )
-        if contact.get("phone"):
-            requirements["phone"] = contact["phone"]
-            enquiry.phone = contact["phone"]
-        if contact.get("email"):
-            requirements["email"] = contact["email"]
-            enquiry.email = contact["email"]
-        requirements["preferred_callback_timezone"] = timezone_name
-        has_callback_time_context = bool(re.search(
-            r"\b(?:today|tonight|tomorrow|morning|afternoon|evening|"
-            r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
-            r"next week|on \w+|\d{1,2}(?::\d{2})?\s*(?:am|pm)|at\s+\d)\b",
-            text,
-            re.IGNORECASE,
-        ))
-        if callback_window.get("clarification"):
-            if not has_callback_time_context:
-                _prepare_callback_request(enquiry, requirements, timezone_name)
-                enquiry.requirements = requirements
-                return SalesTurn(
-                    message="When would be a convenient time for our colleague to call you?",
-                    should_sync=True,
-                )
-            _prepare_callback_request(enquiry, requirements, timezone_name)
-            enquiry.requirements = requirements
-            return SalesTurn(
-                message=callback_window["clarification"],
-                should_sync=True,
-            )
-        if not requirements.get("preferred_callback_at"):
-            _prepare_callback_request(enquiry, requirements, timezone_name)
-            enquiry.requirements = requirements
-            return SalesTurn(
-                message="When would be a convenient time for our colleague to call you?",
-                should_sync=True,
-            )
-        flow["state"] = PHONE_CONTACT
-        missing = [
-            label
-            for key, label in (("phone", "phone number"), ("email", "email address"))
-            if not requirements.get(key)
-        ]
-        if missing:
-            _prepare_callback_request(enquiry, requirements, timezone_name)
-            enquiry.requirements = requirements
-            return SalesTurn(
-                message=f"Please share your {' and '.join(missing)}.",
-                should_sync=True,
-            )
-        flow["state"] = PHONE_SUBMISSION
-        _prepare_callback_request(enquiry, requirements, timezone_name)
-        enquiry.requirements = requirements
-        return SalesTurn(
-            message="I’m submitting your callback request to the property team.",
-            should_sync=True,
         )
 
     if _is_human_request(text) and not _is_live_chat(text) and not _is_phone_call(text):
@@ -740,109 +892,20 @@ def advance_universal_chat(
                 should_handoff=True,
             )
         if _is_phone_call(text):
-            flow["state"] = PHONE_AVAILABILITY
-            flow["communication"] = "PHONE_CALL"
-            requirements["communication_type"] = "phone_call"
-            requirements["callback_requested"] = True
-            requirements["universal_chat"] = flow
+            _begin_callback_draft(requirements, flow, timezone_name)
             enquiry.requirements = requirements
-            return SalesTurn(message="Sure! May I know your availability for a call?")
+            return _collect_callback_draft(
+                enquiry,
+                requirements,
+                flow,
+                text,
+                timezone_name,
+                now=now,
+            )
         return SalesTurn(
             message="How would you prefer to connect with our team?",
             actions=COMMUNICATION_ACTIONS,
         )
-
-    if state == PHONE_AVAILABILITY:
-        contact = _extract_contact(
-            text,
-            awaiting_phone=not requirements.get("phone"),
-            awaiting_email=not requirements.get("email"),
-        )
-        if contact.get("phone"):
-            requirements["phone"] = contact["phone"]
-            enquiry.phone = contact["phone"]
-        if contact.get("email"):
-            requirements["email"] = contact["email"]
-            enquiry.email = contact["email"]
-        parsed = parse_callback_window(
-            text,
-            timezone_name,
-            existing_date=requirements.get("preferred_callback_date"),
-            existing_time=requirements.get("preferred_callback_time"),
-            now=now,
-        )
-        if parsed.get("date"):
-            requirements["preferred_callback_date"] = parsed["date"]
-        if parsed.get("time"):
-            requirements["preferred_callback_time"] = parsed["time"]
-        requirements["preferred_callback_timezone"] = timezone_name
-        if parsed.get("clarification"):
-            if parsed.get("date") or parsed.get("time"):
-                _prepare_callback_request(enquiry, requirements, timezone_name)
-            requirements["universal_chat"] = flow
-            enquiry.requirements = requirements
-            return SalesTurn(
-                message=parsed["clarification"],
-                should_sync=bool(parsed.get("date") or parsed.get("time")),
-            )
-        requirements["preferred_callback_date"] = parsed["date"]
-        requirements["preferred_callback_time"] = parsed["time"]
-        requirements["preferred_callback_at"] = parsed["at"]
-        flow["state"] = PHONE_CONTACT
-        missing = [
-            label
-            for key, label in (("phone", "phone number"), ("email", "email address"))
-            if not requirements.get(key)
-        ]
-        if not missing:
-            flow["state"] = PHONE_SUBMISSION
-            _prepare_callback_request(enquiry, requirements, timezone_name)
-            requirements["universal_chat"] = flow
-            enquiry.requirements = requirements
-            return SalesTurn(
-                message="I’m submitting your callback request to the property team.",
-                should_sync=True,
-            )
-        _prepare_callback_request(enquiry, requirements, timezone_name)
-        requirements["universal_chat"] = flow
-        enquiry.requirements = requirements
-        return SalesTurn(
-            message=f"Please share your {' and '.join(missing)}.",
-            should_sync=True,
-        )
-
-    if state == PHONE_CONTACT:
-        contact = _extract_contact(
-            text,
-            awaiting_phone=not requirements.get("phone"),
-            awaiting_email=not requirements.get("email"),
-        )
-        if contact.get("phone"):
-            requirements["phone"] = contact["phone"]
-            enquiry.phone = contact["phone"]
-        if contact.get("email"):
-            requirements["email"] = contact["email"]
-            enquiry.email = contact["email"]
-        missing = []
-        if not requirements.get("phone"):
-            missing.append("phone number")
-        if not requirements.get("email"):
-            missing.append("email address")
-        if missing:
-            requirements["universal_chat"] = flow
-            enquiry.requirements = requirements
-            return SalesTurn(message=f"Please share your valid {' and '.join(missing)}.")
-        flow["state"] = PHONE_SUBMISSION
-        _prepare_callback_request(enquiry, requirements, timezone_name)
-        requirements["universal_chat"] = flow
-        enquiry.requirements = requirements
-        return SalesTurn(
-            message="I’m submitting your callback request to the property team.",
-            should_sync=True,
-        )
-
-    if state == PHONE_SUBMISSION and requirements.get("callback_status") == "RECORDED":
-        return SalesTurn(message="Your callback request is already recorded.")
 
     if intent in {"BUY", "RENT"}:
         filters = _search_filters(requirements)

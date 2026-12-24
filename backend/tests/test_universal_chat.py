@@ -1,6 +1,8 @@
 import pytest
+from datetime import datetime
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
+from zoneinfo import ZoneInfo
 
 from backend.app.database import Base
 from backend.app.models import Conversation, Enquiry
@@ -109,53 +111,226 @@ def test_changed_location_performs_a_new_search(monkeypatch):
     assert searches[-1]["location"] == "Porur"
 
 
-def test_phone_call_collects_availability_and_valid_contact(monkeypatch):
+def test_phone_callback_submits_only_after_datetime_phone_and_email(monkeypatch):
     db = make_db()
     eq = enquiry(db)
     eq.requirements = {
-        "customer_name": "Sam",
-        "location": "Porur",
+        "customer_name": "Bachan",
+        "location": "Saidapet",
         "customer_intent": "BUY",
         "property_type": "Apartment",
     }
     db.commit()
+    now = datetime(2026, 12, 24, 9, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
 
     turn = universal_chat.advance_universal_chat(
-        db, eq, "Phone call", "Asia/Kolkata",
+        db, eq, "Phone call", "Asia/Kolkata", now=now,
     )
-    assert turn.message == "When would be a convenient time for our colleague to call you?"
-    assert turn.should_sync is True
-    assert eq.requirements["callback_requested"] is True
-    assert len(eq.requirements["callback_requests"]) == 1
-    request_id = eq.requirements["callback_enquiry"]["request_id"]
+    assert turn.message == "When would be a convenient date and time for our colleague to call you?"
+    assert turn.should_sync is False
+    assert eq.requirements["callback_workflow"]["state"] == "awaiting_callback_datetime"
+    assert eq.requirements["callback_workflow"]["state_history"] == ["awaiting_callback_datetime"]
+    assert "callback_requested" not in eq.requirements
+    assert "callback_enquiry" not in eq.requirements
+    assert "callback_requests" not in eq.requirements
 
     turn = universal_chat.advance_universal_chat(
-        db, eq, "Tomorrow at 3 PM", "Asia/Kolkata",
-        now=None,
+        db, eq, "December 26, 2026, 11 AM", "Asia/Kolkata", now=now,
     )
-    assert "phone number and email address" in turn.message
+    assert turn.message == "Thank you. May I have your phone number, please?"
+    assert turn.should_sync is False
+    assert eq.requirements["callback_workflow"]["state"] == "awaiting_callback_phone"
+    assert "awaiting_callback_datetime" in eq.requirements["callback_workflow"]["state_history"]
+    assert "callback_requested" not in eq.requirements
+    db.commit()
+    db.expire_all()
+    eq = enquiry(db)
+    assert eq.requirements["callback_workflow"]["state"] == "awaiting_callback_phone"
 
     turn = universal_chat.advance_universal_chat(
-        db, eq, "+91 98765 43210 sam@example.com", "Asia/Kolkata",
+        db, eq, "+91 98765 43210", "Asia/Kolkata", now=now,
     )
-    assert turn.should_sync is True
+    assert turn.message == "May I have your email address, please?"
+    assert turn.should_sync is False
     assert eq.phone == "+919876543210"
-    assert eq.email == "sam@example.com"
+    assert eq.requirements["callback_workflow"]["state"] == "awaiting_callback_email"
+    assert "callback_requested" not in eq.requirements
+
+    turn = universal_chat.advance_universal_chat(
+        db, eq, "bachan@example.com", "Asia/Kolkata", now=now,
+    )
+    assert turn.should_sync is True
+    assert turn.message == "I’m submitting your callback request to the property team."
+    assert eq.email == "bachan@example.com"
     assert eq.requirements["callback_requested"] is True
     callback = eq.requirements["callback_enquiry"]
     assert callback["communication_type"] == "phone_call"
     assert callback["request_status"] == "pending_callback"
     assert callback["conversation_id"] == eq.conversation_id
-    assert callback["preferred_callback"]["date"] == eq.requirements["preferred_callback_date"]
-    assert callback["preferred_callback"]["time"] == eq.requirements["preferred_callback_time"]
+    assert callback["preferred_callback"]["date"] == "2026-12-26"
+    assert callback["preferred_callback"]["time"] == "11:00"
+    assert callback["customer"] == {
+        "name": "Bachan",
+        "phone": "+919876543210",
+        "email": "bachan@example.com",
+    }
+    assert callback["location"] == "Saidapet"
+    assert callback["intent"] == "BUY"
+    assert callback["requirements"]["property_type"] == "Apartment"
+    assert eq.requirements["callback_workflow"]["state"] == "submitting_callback"
+    assert eq.requirements["callback_workflow"]["state_history"][-1] == "submitting_callback"
+    request_id = callback["request_id"]
     assert len(eq.requirements["callback_requests"]) == 1
 
     retry = universal_chat.advance_universal_chat(
-        db, eq, "Please retry", "Asia/Kolkata",
+        db, eq, "Please retry", "Asia/Kolkata", now=now,
+    )
+    assert retry.should_sync is False
+    assert eq.requirements["callback_enquiry"]["request_id"] == request_id
+    assert len(eq.requirements["callback_requests"]) == 1
+
+    workflow = dict(eq.requirements["callback_workflow"])
+    workflow["status"] = "RETRY_REQUIRED"
+    eq.requirements["callback_workflow"] = workflow
+    eq.requirements["callback_status"] = "RETRY_REQUIRED"
+    retry = universal_chat.advance_universal_chat(
+        db, eq, "Please retry", "Asia/Kolkata", now=now,
     )
     assert retry.should_sync is True
-    assert eq.requirements["callback_enquiry"]["request_id"] == request_id == callback["request_id"]
+    assert eq.requirements["callback_workflow"]["request_id"] == request_id
     assert len(eq.requirements["callback_requests"]) == 1
+
+
+def test_callback_draft_reuses_details_given_together_and_rejects_bad_contacts():
+    db = make_db()
+    eq = enquiry(db)
+    eq.customer_name = "Bachan"
+    eq.requirements = {"customer_name": "Bachan"}
+    now = datetime(2026, 12, 24, 9, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+
+    universal_chat.advance_universal_chat(
+        db, eq, "Phone call", "Asia/Kolkata", now=now,
+    )
+    turn = universal_chat.advance_universal_chat(
+        db,
+        eq,
+        "December 26, 2026, 11 AM +1 415 555 0142",
+        "Asia/Kolkata",
+        now=now,
+    )
+    assert turn.message == "Thank you. May I have your phone number, please?"
+    assert "phone" not in (eq.requirements or {})
+    assert "callback_requested" not in eq.requirements
+
+    turn = universal_chat.advance_universal_chat(
+        db, eq, "12345", "Asia/Kolkata", now=now,
+    )
+    assert "valid phone number" in turn.message
+    assert "callback_requested" not in eq.requirements
+
+
+def test_callback_draft_accepts_datetime_phone_and_email_in_one_message():
+    db = make_db()
+    eq = enquiry(db)
+    eq.customer_name = "Bachan"
+    eq.requirements = {"customer_name": "Bachan"}
+    now = datetime(2026, 12, 24, 9, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+
+    universal_chat.advance_universal_chat(db, eq, "Phone call", "Asia/Kolkata", now=now)
+    turn = universal_chat.advance_universal_chat(
+        db,
+        eq,
+        "December 26, 2026 at 11 AM, +91 98765 43210, bachan@example.com",
+        "Asia/Kolkata",
+        now=now,
+    )
+
+    assert turn.should_sync is True
+    assert eq.requirements["callback_requested"] is True
+    assert eq.phone == "+919876543210"
+    assert eq.email == "bachan@example.com"
+    assert eq.requirements["callback_enquiry"]["preferred_callback"] == {
+        "date": "2026-12-26",
+        "time": "11:00",
+        "at": "2026-12-26T05:30:00+00:00",
+        "timezone": "Asia/Kolkata",
+    }
+
+
+def test_callback_draft_rejects_invalid_email_until_a_valid_address_is_supplied():
+    db = make_db()
+    eq = enquiry(db)
+    eq.customer_name = "Bachan"
+    eq.requirements = {"customer_name": "Bachan"}
+    now = datetime(2026, 12, 24, 9, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+
+    universal_chat.advance_universal_chat(db, eq, "Phone call", "Asia/Kolkata", now=now)
+    universal_chat.advance_universal_chat(
+        db, eq, "December 26, 2026 at 11 AM", "Asia/Kolkata", now=now,
+    )
+    universal_chat.advance_universal_chat(
+        db, eq, "+91 98765 43210", "Asia/Kolkata", now=now,
+    )
+    invalid = universal_chat.advance_universal_chat(
+        db, eq, "not-an-email", "Asia/Kolkata", now=now,
+    )
+    assert "valid email address" in invalid.message
+    assert invalid.should_sync is False
+    assert "callback_requested" not in eq.requirements
+
+    valid = universal_chat.advance_universal_chat(
+        db, eq, "bachan@example.com", "Asia/Kolkata", now=now,
+    )
+    assert valid.should_sync is True
+    assert eq.requirements["callback_requested"] is True
+
+
+def test_callback_draft_reuses_existing_verified_contact_details():
+    db = make_db()
+    eq = enquiry(db)
+    eq.requirements = {
+        "customer_name": "Bachan",
+        "phone": "+919876543210",
+        "email": "bachan@example.com",
+    }
+    now = datetime(2026, 12, 24, 9, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+
+    universal_chat.advance_universal_chat(db, eq, "Phone call", "Asia/Kolkata", now=now)
+    turn = universal_chat.advance_universal_chat(
+        db, eq, "December 26, 2026 at 11 AM", "Asia/Kolkata", now=now,
+    )
+
+    assert turn.should_sync is True
+    assert eq.phone == "+919876543210"
+    assert eq.email == "bachan@example.com"
+    assert eq.requirements["callback_enquiry"]["customer"] == {
+        "name": "Bachan",
+        "phone": "+919876543210",
+        "email": "bachan@example.com",
+    }
+
+
+def test_callback_draft_clarifies_ambiguous_and_past_times_without_submission():
+    db = make_db()
+    eq = enquiry(db)
+    eq.customer_name = "Bachan"
+    eq.requirements = {"customer_name": "Bachan"}
+    now = datetime(2026, 12, 24, 9, 0, tzinfo=ZoneInfo("Asia/Kolkata"))
+
+    universal_chat.advance_universal_chat(db, eq, "Phone call", "Asia/Kolkata", now=now)
+    ambiguous = universal_chat.advance_universal_chat(
+        db, eq, "December 26 at 11", "Asia/Kolkata", now=now,
+    )
+    assert "AM or PM" in ambiguous.message
+    assert ambiguous.should_sync is False
+    assert "callback_requested" not in eq.requirements
+
+    past = universal_chat.advance_universal_chat(
+        db, eq, "December 23, 2026 at 11 AM", "Asia/Kolkata", now=now,
+    )
+    assert "already passed" in past.message
+    assert past.should_sync is False
+    assert "callback_requested" not in eq.requirements
 
 
 def test_assigned_callback_is_not_reported_as_pending_or_confirmed():

@@ -452,6 +452,16 @@ def _callback_request_id(payload: dict) -> str | None:
     return None
 
 
+def _record_callback_state(workflow: dict, state: str) -> None:
+    history = workflow.get("state_history")
+    if not isinstance(history, list):
+        history = []
+    if not history or history[-1] != state:
+        history.append(state)
+    workflow["state"] = state
+    workflow["state_history"] = history[-12:]
+
+
 def _update_callback_delivery_state(
     db: Session,
     record: IntegrationOutbox,
@@ -484,6 +494,11 @@ def _update_callback_delivery_state(
         status=status,
         assignment_status="PENDING" if delivered else "RETRY_REQUIRED",
     )
+    if delivered:
+        _record_callback_state(workflow, "callback_submitted")
+        _record_callback_state(workflow, "awaiting_employee_assignment")
+    else:
+        _record_callback_state(workflow, "submitting_callback")
     callback.update(
         status=status,
         assignment_status="PENDING" if delivered else "RETRY_REQUIRED",
@@ -494,7 +509,11 @@ def _update_callback_delivery_state(
     requests = requirements.get("callback_requests")
     if isinstance(requests, list):
         requirements["callback_requests"] = [
-            {**item, "status": status}
+            {
+                **item,
+                "status": status,
+                "state": "awaiting_employee_assignment" if delivered else "submitting_callback",
+            }
             if isinstance(item, dict) and item.get("request_id") == request_id
             else item
             for item in requests
@@ -509,20 +528,30 @@ def _update_callback_delivery_state(
     enquiry.lead_status = "New"
     db.flush()
 
-    if not delivered:
-        return
-    receipt_external_id = f"haven:callback:{request_id}:received"
+    receipt_external_id = (
+        f"haven:callback:{request_id}:received"
+        if delivered
+        else f"haven:callback:{request_id}:submission-failed"
+    )
     if db.scalar(select(ChatMessage.id).where(ChatMessage.external_id == receipt_external_id)):
         return
-    customer_name = (enquiry.customer_name or "").strip()
-    greeting = f"Thanks, {customer_name}! " if customer_name else "Thanks! "
+    customer_name = (enquiry.customer_name or requirements.get("customer_name") or "").strip()
+    customer_name = customer_name or "there"
+    content = (
+        f"Thank you, {customer_name}! Your callback request has been successfully submitted "
+        "to our property team.\n\nWe have received your preferred callback date and time, phone "
+        "number and email address. Your request is now awaiting employee assignment and callback "
+        "confirmation. We will update you once a colleague is assigned."
+        if delivered
+        else (
+            "I couldn’t submit your callback request to the property team. It has not been received. "
+            "Please reply “retry” and I’ll safely try again."
+        )
+    )
     receipt = ChatMessage(
         conversation_id=record.conversation_id,
         role="model",
-        content=(
-            f"{greeting}Your callback request is with the property team. "
-            "Assignment is pending; the call is not scheduled until the team confirms availability."
-        ),
+        content=content,
         external_id=receipt_external_id,
         channel=conversation.channel or "live_chat",
         created_at=datetime.now(timezone.utc).replace(tzinfo=None),
@@ -712,6 +741,14 @@ def get_crm_conversation_state(db: Session, conversation_id: str) -> dict:
                 result.get("callback_assignee_name") is not None
                 and not isinstance(result.get("callback_assignee_name"), str)
             )
+            or (
+                result.get("callback_assignee_id") is not None
+                and not isinstance(result.get("callback_assignee_id"), str)
+            )
+            or (
+                result.get("callback_confirmed_at") is not None
+                and not isinstance(result.get("callback_confirmed_at"), str)
+            )
         ):
             raise CRMRequestError("CRM returned an invalid control state.")
         previous_mode = conversation.ai_control_mode
@@ -724,21 +761,60 @@ def get_crm_conversation_state(db: Session, conversation_id: str) -> dict:
                 callback = requirements.get(key)
                 if isinstance(callback, dict) and callback.get("request_id"):
                     callback_request_id = callback.get("request_id")
-                    requirements[key] = {
+                    updated_callback = {
                         **callback,
                         "status": "ASSIGNED",
                         "assignment_status": "ASSIGNED",
+                        "assigned_employee_id": result.get("callback_assignee_id"),
                         "assigned_employee_name": result.get("callback_assignee_name"),
                     }
+                    _record_callback_state(updated_callback, "employee_assigned")
+                    requirements[key] = updated_callback
             requirements["callback_status"] = "ASSIGNED"
             requests = requirements.get("callback_requests")
             if isinstance(requests, list):
                 requirements["callback_requests"] = [
                     {
                         **item,
+                        "state": "employee_assigned",
                         "status": "ASSIGNED",
                         "assignment_status": "ASSIGNED",
+                        "assigned_employee_id": result.get("callback_assignee_id"),
                         "assigned_employee_name": result.get("callback_assignee_name"),
+                    }
+                    if isinstance(item, dict) and item.get("request_id") == callback_request_id
+                    else item
+                    for item in requests
+                ]
+            conversation.enquiry.requirements = requirements
+        if result.get("callback_confirmed_at") and conversation.enquiry:
+            requirements = dict(conversation.enquiry.requirements or {})
+            callback_request_id = None
+            for key in ("callback_workflow", "callback_enquiry"):
+                callback = requirements.get(key)
+                if isinstance(callback, dict) and callback.get("request_id"):
+                    callback_request_id = callback.get("request_id")
+                    updated_callback = {
+                        **callback,
+                        "status": "CONFIRMED",
+                        "callback_confirmed_at": result["callback_confirmed_at"],
+                        "confirmed_callback": {
+                            "date": result.get("requested_callback_date"),
+                            "time": result.get("requested_callback_time"),
+                            "timezone": result.get("requested_callback_timezone") or "Asia/Kolkata",
+                        },
+                    }
+                    _record_callback_state(updated_callback, "callback_confirmed")
+                    requirements[key] = updated_callback
+            requirements["callback_status"] = "CONFIRMED"
+            requests = requirements.get("callback_requests")
+            if isinstance(requests, list):
+                requirements["callback_requests"] = [
+                    {
+                        **item,
+                        "state": "callback_confirmed",
+                        "status": "CONFIRMED",
+                        "callback_confirmed_at": result["callback_confirmed_at"],
                     }
                     if isinstance(item, dict) and item.get("request_id") == callback_request_id
                     else item
