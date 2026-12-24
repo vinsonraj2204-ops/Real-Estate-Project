@@ -43,6 +43,7 @@ PROPERTY_FOLLOWUP = (
     "Can I connect you with my colleague for a better understanding? "
     "You can reply ‘Live chat’, ‘Phone call’, or ‘Book a site visit’."
 )
+COMMUNICATION_CHOICE_PROMPT = "Would you prefer a live chat or a phone call?"
 PROPERTY_FOLLOWUP_ACTIONS: list[dict[str, str]] = []
 YES_NO_ACTIONS = [
     {"label": "Yes", "value": "Yes"},
@@ -421,12 +422,20 @@ def _is_human_request(text: str) -> bool:
     ))
 
 
+def _is_colleague_acceptance(text: str) -> bool:
+    return bool(re.search(
+        r"\b(?:ok(?:ay)?|sure|yes|please)\b.{0,40}\bconnect\b.{0,30}\bcolleague\b",
+        text,
+        re.IGNORECASE,
+    ))
+
+
 def _is_live_chat(text: str) -> bool:
     return bool(re.search(r"\b(?:live\s*chat|chat)\b", text, re.IGNORECASE))
 
 
 def _is_phone_call(text: str) -> bool:
-    return bool(re.search(r"\b(?:phone\s*call|call|callback)\b", text, re.IGNORECASE))
+    return bool(re.search(r"\b(?:phone\s*call{1,2}|call|callback)\b", text, re.IGNORECASE))
 
 
 def _is_site_visit(text: str) -> bool:
@@ -754,7 +763,11 @@ def advance_universal_chat(
         requirements["universal_chat"] = flow
         enquiry.requirements = requirements
         return SalesTurn(
-            message=PROPERTY_FOLLOWUP,
+            message=(
+                COMMUNICATION_CHOICE_PROMPT
+                if _is_colleague_acceptance(text)
+                else PROPERTY_FOLLOWUP
+            ),
         )
 
     if _is_live_chat(text):
@@ -875,7 +888,7 @@ def advance_universal_chat(
             requirements["universal_chat"] = flow
             enquiry.requirements = requirements
             return SalesTurn(
-                message="How would you prefer to connect with our team?",
+                message=COMMUNICATION_CHOICE_PROMPT,
                 actions=COMMUNICATION_ACTIONS,
             )
 
@@ -903,7 +916,7 @@ def advance_universal_chat(
                 now=now,
             )
         return SalesTurn(
-            message="How would you prefer to connect with our team?",
+            message=COMMUNICATION_CHOICE_PROMPT,
             actions=COMMUNICATION_ACTIONS,
         )
 

@@ -181,7 +181,6 @@ def test_phone_callback_submits_only_after_datetime_phone_and_email(monkeypatch)
     assert eq.requirements["callback_workflow"]["state_history"][-1] == "submitting_callback"
     request_id = callback["request_id"]
     assert len(eq.requirements["callback_requests"]) == 1
-
     retry = universal_chat.advance_universal_chat(
         db, eq, "Please retry", "Asia/Kolkata", now=now,
     )
@@ -199,6 +198,83 @@ def test_phone_callback_submits_only_after_datetime_phone_and_email(monkeypatch)
     assert retry.should_sync is True
     assert eq.requirements["callback_workflow"]["request_id"] == request_id
     assert len(eq.requirements["callback_requests"]) == 1
+
+
+@pytest.mark.parametrize("selection", ["phonecall", "phonecalll", "phone call"])
+def test_phone_call_selection_variants_start_callback_draft(selection):
+    db = make_db()
+    eq = enquiry(db)
+    eq.customer_name = "Bachan"
+    eq.requirements = {
+        "customer_name": "Bachan",
+        "location": "Saidapet",
+        "customer_intent": "BUY",
+    }
+
+    turn = universal_chat.advance_universal_chat(
+        db, eq, selection, "Asia/Kolkata",
+        now=datetime(2026, 12, 24, 6, 41, tzinfo=ZoneInfo("Asia/Kolkata")),
+    )
+
+    assert turn.message == "When would be a convenient date and time for our colleague to call you?"
+    assert eq.requirements["callback_workflow"]["state"] == "awaiting_callback_datetime"
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_time", "expected_utc"),
+    [
+        ("today 7pm", "19:00", "2026-12-24T13:30:00+00:00"),
+        ("today 12:11 pm", "12:11", "2026-12-24T06:41:00+00:00"),
+    ],
+)
+def test_callback_draft_keeps_today_times_in_asia_kolkata(
+    message, expected_time, expected_utc,
+):
+    db = make_db()
+    eq = enquiry(db)
+    eq.customer_name = "Bachan"
+    eq.requirements = {
+        "customer_name": "Bachan",
+        "location": "Saidapet",
+        "customer_intent": "BUY",
+        "callback_workflow": {"state": "awaiting_callback_datetime"},
+    }
+    now = datetime(2026, 12, 24, 6, 41, tzinfo=ZoneInfo("Asia/Kolkata"))
+
+    turn = universal_chat.advance_universal_chat(
+        db, eq, message, "Asia/Kolkata", now=now,
+    )
+
+    assert turn.message == "Thank you. May I have your phone number, please?"
+    assert eq.requirements["preferred_callback_date"] == "2026-12-24"
+    assert eq.requirements["preferred_callback_time"] == expected_time
+    assert eq.requirements["preferred_callback_at"] == expected_utc
+    assert eq.requirements["preferred_callback_timezone"] == "Asia/Kolkata"
+
+
+def test_colleague_acceptance_asks_for_communication_choice_once():
+    db = make_db()
+    eq = enquiry(db)
+    eq.customer_name = "Bachan"
+    eq.requirements = {
+        "customer_name": "Bachan",
+        "location": "Saidapet",
+        "customer_intent": "BUY",
+    }
+
+    turn = universal_chat.advance_universal_chat(
+        db, eq, "ok connect with your colleague", "Asia/Kolkata",
+    )
+
+    assert turn.message == "Would you prefer a live chat or a phone call?"
+    assert turn.actions == []
+    assert eq.requirements["universal_chat"]["state"] == universal_chat.SELECT_COMMUNICATION
+
+    selected = universal_chat.advance_universal_chat(
+        db, eq, "Live chat", "Asia/Kolkata",
+    )
+    assert selected.should_handoff is True
+    assert "Would you prefer" not in selected.message
 
 
 def test_callback_draft_reuses_details_given_together_and_rejects_bad_contacts():
