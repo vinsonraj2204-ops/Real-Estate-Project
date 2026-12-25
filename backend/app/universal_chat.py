@@ -60,6 +60,58 @@ def _text(text: str) -> str:
     return " ".join(str(text or "").strip().split())
 
 
+def _valid_customer_name(value: Any) -> bool:
+    return isinstance(value, str) and 2 <= len(value.strip()) <= 160
+
+
+def _explicit_name_candidate(text: str) -> str | None:
+    match = re.search(
+        r"\b(?:my name is|name is|i am|i'm|this is|call me)\s+"
+        r"([\w][\w.'’\-]*(?:\s+[\w][\w.'’\-]*){0,3})",
+        text,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    candidate = re.split(
+        r"\b(?:and i|i want|i'm looking|looking|buy|sell|rent|in|near|from)\b|[,;]",
+        match.group(1),
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
+    return " ".join(candidate.strip(" \t\r\n.,!?").split())
+
+
+def _is_invalid_name_length_reply(text: str) -> bool:
+    if (
+        _is_greeting(text)
+        or _is_phone_call(text)
+        or _is_live_chat(text)
+        or _is_site_visit(text)
+        or _is_human_request(text)
+        or _is_yes(text)
+        or _is_no(text)
+        or "@" in text
+        or re.search(r"\d{7}", text)
+    ):
+        return False
+    explicit_candidate = _explicit_name_candidate(text)
+    if explicit_candidate:
+        return not _valid_customer_name(explicit_candidate)
+    words = re.findall(r"[A-Za-z][A-Za-z.'-]*", text)
+    if not 1 <= len(words) <= 4 or any(
+        word.casefold() in {
+            "hi", "hello", "looking", "buy", "buying", "sell", "selling",
+            "rent", "renting", "lease", "property", "properties", "apartment",
+            "flat", "house", "home", "villa", "land", "plot", "commercial",
+            "want", "need", "searching", "find", "for", "in", "near",
+        }
+        for word in words
+    ):
+        return False
+    return not _valid_customer_name(" ".join(words))
+
+
 def _plain_name(text: str) -> str | None:
     if (
         _is_greeting(text)
@@ -73,9 +125,12 @@ def _plain_name(text: str) -> str | None:
         return None
 
 
+    explicit_candidate = _explicit_name_candidate(text)
+    if explicit_candidate is not None:
+        return explicit_candidate if _valid_customer_name(explicit_candidate) else None
     name = _extract_name(text, True)
     if name:
-        return name
+        return name if _valid_customer_name(name) else None
     words = re.findall(r"[A-Za-z][A-Za-z.'-]*", text)
     if 1 <= len(words) <= 4 and not any(
         word.casefold() in {
@@ -86,7 +141,8 @@ def _plain_name(text: str) -> str | None:
         }
         for word in words
     ):
-        return " ".join(words)
+        candidate = " ".join(words)
+        return candidate if _valid_customer_name(candidate) else None
     return None
 
 
@@ -310,7 +366,13 @@ def _collect_callback_draft(
     if state == "awaiting_callback_name":
         name = _plain_name(text)
         if not name:
-            return SalesTurn(message="May I have your name, please?")
+            return SalesTurn(
+                message=(
+                    "Please provide your full name (2 to 160 characters)."
+                    if _is_invalid_name_length_reply(text)
+                    else "May I know your name, please?"
+                )
+            )
         requirements["customer_name"] = name
         enquiry.customer_name = name
 
@@ -409,7 +471,7 @@ def _collect_callback_draft(
         flow["state"] = PHONE_CONTACT
         requirements["universal_chat"] = flow
         enquiry.requirements = requirements
-        return SalesTurn(message="May I have your name, please?")
+        return SalesTurn(message="Please provide your full name (2 to 160 characters).")
 
     _prepare_callback_request(enquiry, requirements, timezone_name)
     workflow = dict(requirements.get("callback_workflow") or {})
@@ -537,9 +599,16 @@ def _advance_universal_chat_rules(
             )
 
     if requirements.get("customer_name"):
-        enquiry.customer_name = requirements["customer_name"]
+        if _valid_customer_name(requirements["customer_name"]):
+            enquiry.customer_name = requirements["customer_name"]
+        else:
+            requirements.pop("customer_name", None)
+            enquiry.customer_name = None
     elif enquiry.customer_name:
-        requirements["customer_name"] = enquiry.customer_name
+        if _valid_customer_name(enquiry.customer_name):
+            requirements["customer_name"] = enquiry.customer_name
+        else:
+            enquiry.customer_name = None
     if enquiry.phone:
         requirements["phone"] = enquiry.phone
     if enquiry.email:
@@ -831,7 +900,13 @@ def _advance_universal_chat_rules(
                 "step": "name",
             }
             enquiry.requirements = requirements
-            return SalesTurn(message="May I know your name, please?")
+            return SalesTurn(
+                message=(
+                    "Please provide your full name (2 to 160 characters)."
+                    if _is_invalid_name_length_reply(text)
+                    else "May I know your name, please?"
+                )
+            )
 
     if state == COLLECT_LOCATION:
         location = _normalize_location(location)
@@ -1099,8 +1174,10 @@ def advance_universal_chat(
         }
         for key in fact_fields:
             if key in facts:
+                if key == "customer_name" and not _valid_customer_name(facts[key]):
+                    continue
                 requirements[key] = facts[key]
-        if facts.get("customer_name"):
+        if _valid_customer_name(facts.get("customer_name")):
             enquiry.customer_name = facts["customer_name"]
         if facts.get("phone") and _valid_callback_phone(facts["phone"]):
             requirements["phone"] = facts["phone"]

@@ -85,7 +85,7 @@ def _extract_name(text: str, awaiting_name: bool) -> str | None:
     if not candidate:
         return None
     candidate = " ".join(candidate.strip(" \t\r\n.,!?").split())
-    if len(candidate) < 2 or len(candidate) > 100:
+    if len(candidate) < 2 or len(candidate) > 160:
         return None
     if re.search(r"\b(?:looking|searching|interested|buying|selling|renting|property|home|house|apartment)\b", candidate, re.IGNORECASE):
         return None

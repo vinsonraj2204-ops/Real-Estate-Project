@@ -72,6 +72,61 @@ def test_name_reply_is_not_misclassified_as_location(reply, monkeypatch):
     assert eq.requirements["universal_chat"]["state"] == universal_chat.IDENTIFY_INTENT
 
 
+@pytest.mark.parametrize("reply", ["K", "A" * 161])
+def test_invalid_customer_name_is_rejected_while_collecting_name(reply, monkeypatch):
+    db = make_db()
+    eq = enquiry(db)
+    eq.requirements = {"universal_chat": {"state": universal_chat.COLLECT_NAME}}
+    monkeypatch.setattr(universal_chat, "interpret_customer_turn", lambda _text: None)
+    monkeypatch.setattr(
+        universal_chat,
+        "_search",
+        lambda *_args: pytest.fail("A property search must wait for a valid full name."),
+    )
+
+    turn = universal_chat.advance_universal_chat(db, eq, reply, "Asia/Kolkata")
+
+    assert turn.message == "Please provide your full name (2 to 160 characters)."
+    assert eq.customer_name is None
+    assert "customer_name" not in eq.requirements
+    assert eq.requirements["universal_chat"]["state"] == universal_chat.COLLECT_NAME
+
+
+@pytest.mark.parametrize("reply", ["My name is K", "I am " + ("A" * 161)])
+def test_invalid_explicit_customer_name_is_rejected(reply, monkeypatch):
+    db = make_db()
+    eq = enquiry(db)
+    eq.requirements = {"universal_chat": {"state": universal_chat.COLLECT_NAME}}
+    monkeypatch.setattr(universal_chat, "interpret_customer_turn", lambda _text: None)
+
+    turn = universal_chat.advance_universal_chat(db, eq, reply, "Asia/Kolkata")
+
+    assert turn.message == "Please provide your full name (2 to 160 characters)."
+    assert eq.customer_name is None
+    assert "customer_name" not in eq.requirements
+
+
+def test_invalid_interpreted_customer_name_is_not_saved(monkeypatch):
+    db = make_db()
+    eq = enquiry(db)
+    eq.requirements = {"universal_chat": {"state": universal_chat.COLLECT_NAME}}
+    monkeypatch.setattr(
+        universal_chat,
+        "interpret_customer_turn",
+        lambda _text: {
+            "normalized_english": "K",
+            "language": "English",
+            "fields": {"customer_name": "K"},
+        },
+    )
+
+    turn = universal_chat.advance_universal_chat(db, eq, "K", "Asia/Kolkata")
+
+    assert turn.message == "Please provide your full name (2 to 160 characters)."
+    assert eq.customer_name is None
+    assert "customer_name" not in eq.requirements
+
+
 def test_name_reply_does_not_become_a_location_when_sales_step_state_is_out_of_sync(monkeypatch):
     db = make_db()
     eq = enquiry(db)

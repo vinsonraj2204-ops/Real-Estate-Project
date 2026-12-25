@@ -96,6 +96,51 @@ def _iso_utc(value: datetime | None) -> str | None:
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _safe_validation_path(value: object) -> str | None:
+    if isinstance(value, list):
+        value = ".".join(str(part) for part in value)
+    if not isinstance(value, str):
+        return None
+    path = value.strip()
+    return path if path and re.fullmatch(r"[A-Za-z0-9_.\[\]-]{1,200}", path) else None
+
+
+def _log_validation_error_details(details: object) -> None:
+    if isinstance(details, list):
+        for item in details:
+            _log_validation_error_details(item)
+        return
+    if not isinstance(details, dict):
+        return
+
+    field_path = next(
+        (
+            _safe_validation_path(details.get(key))
+            for key in ("path", "field_path", "fieldPath", "field")
+            if _safe_validation_path(details.get(key))
+        ),
+        None,
+    )
+    error_code = next(
+        (
+            details.get(key)
+            for key in ("code", "error_code", "errorCode")
+            if isinstance(details.get(key), str)
+            and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", details[key])
+        ),
+        None,
+    )
+    if field_path and error_code:
+        logger.warning(
+            "CRM validation rejected field path=%s code=%s.",
+            field_path,
+            error_code,
+        )
+    for value in details.values():
+        if isinstance(value, (dict, list)):
+            _log_validation_error_details(value)
+
+
 def build_sync_payload(conversation: Conversation, enquiry: Enquiry, messages: list[ChatMessage]) -> dict:
     channel = conversation.channel or "live_chat"
     identity_channel = channel if channel in {"email", "telegram"} else "live_chat"
@@ -104,11 +149,17 @@ def build_sync_payload(conversation: Conversation, enquiry: Enquiry, messages: l
     budget = requirements.get("budget")
     if not isinstance(budget, (int, float)):
         budget = None
+    customer_name = enquiry.customer_name
+    customer_name = (
+        customer_name.strip()
+        if isinstance(customer_name, str) and 2 <= len(customer_name.strip()) <= 160
+        else None
+    )
     payload = {
         "schema_version": 1,
         "channel": channel,
         "customer": {
-            "name": enquiry.customer_name,
+            "name": customer_name,
             "phone": enquiry.phone,
             "email": enquiry.email,
         },
@@ -213,10 +264,13 @@ def _request(
                 error_body = body.get("error") if isinstance(body, dict) else None
                 candidate = error_body.get("message") if isinstance(error_body, dict) else None
                 code_candidate = error_body.get("code") if isinstance(error_body, dict) else None
+                details = error_body.get("details") if isinstance(error_body, dict) else None
                 if isinstance(candidate, str) and candidate.strip():
                     upstream_message = candidate.strip()[:400]
                 if isinstance(code_candidate, str) and re.fullmatch(r"[A-Z0-9_]{1,100}", code_candidate):
                     upstream_code = code_candidate
+                if error.code == 400:
+                    _log_validation_error_details(details)
             except (UnicodeDecodeError, json.JSONDecodeError):
                 pass
         reason_code = upstream_code or "http_error"

@@ -311,6 +311,34 @@ def test_sync_payload_maps_customer_and_web_chat(db):
     assert payload["messages"][0]["id"] == f"haven:{messages[0].id}"
 
 
+@pytest.mark.parametrize("name", ["K", "A" * 161])
+def test_sync_payload_omits_customer_name_outside_crm_length_limits(db, name):
+    conversation = db.get(Conversation, "integration-conversation")
+    enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == conversation.id))
+    messages = db.scalars(
+        select(ChatMessage).where(ChatMessage.conversation_id == conversation.id)
+    ).all()
+    enquiry.customer_name = name
+
+    payload = crm_integration.build_sync_payload(conversation, enquiry, messages)
+
+    assert payload["customer"]["name"] is None
+
+
+def test_sync_payload_keeps_trimmed_name_at_crm_length_boundaries(db):
+    conversation = db.get(Conversation, "integration-conversation")
+    enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == conversation.id))
+    messages = db.scalars(
+        select(ChatMessage).where(ChatMessage.conversation_id == conversation.id)
+    ).all()
+
+    enquiry.customer_name = " Kx "
+    assert crm_integration.build_sync_payload(conversation, enquiry, messages)["customer"]["name"] == "Kx"
+
+    enquiry.customer_name = "  " + ("A" * 160) + "  "
+    assert crm_integration.build_sync_payload(conversation, enquiry, messages)["customer"]["name"] == "A" * 160
+
+
 def test_sync_payload_does_not_label_an_unidentified_agent_notice_as_an_employee(db):
     conversation = db.get(Conversation, "integration-conversation")
     enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == conversation.id))
@@ -2966,7 +2994,10 @@ def test_crm_request_logs_status_and_safe_reason_without_request_data(monkeypatc
                 400,
                 "Bad Request",
                 {},
-                io.BytesIO(b'{"success":false,"error":{"code":"SITE_VISIT_TIME_UNAVAILABLE","message":"That property already has a visit scheduled around this time."}}'),
+                io.BytesIO(
+                    b'{"success":false,"error":{"code":"VALIDATION_FAILED","message":"Invalid request.",'
+                    b'"details":[{"path":"customer.name","code":"too_small","value":"Sensitive Name"}]}}'
+                ),
             )
 
     monkeypatch.setattr(crm_integration.urllib.request, "build_opener", lambda *args: FailedOpener())
@@ -2983,10 +3014,13 @@ def test_crm_request_logs_status_and_safe_reason_without_request_data(monkeypatc
         )
 
     assert error.value.status == 400
-    assert error.value.upstream_message == "That property already has a visit scheduled around this time."
-    assert error.value.upstream_code == "SITE_VISIT_TIME_UNAVAILABLE"
+    assert error.value.upstream_message == "Invalid request."
+    assert error.value.upstream_code == "VALIDATION_FAILED"
     assert "status=400" in caplog.text
-    assert "reason=SITE_VISIT_TIME_UNAVAILABLE" in caplog.text
+    assert "reason=VALIDATION_FAILED" in caplog.text
+    assert "path=customer.name" in caplog.text
+    assert "code=too_small" in caplog.text
+    assert "Sensitive Name" not in caplog.text
     assert private_phone not in caplog.text
     assert private_email not in caplog.text
     assert private_token not in caplog.text
