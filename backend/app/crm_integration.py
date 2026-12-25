@@ -524,6 +524,22 @@ def _update_callback_delivery_state(
     request_id = _callback_request_id(record.payload)
     if not request_id:
         return
+    record_enquiry = record.payload.get("enquiry") if isinstance(record.payload, dict) else None
+    record_requirements = (
+        record_enquiry.get("requirements")
+        if isinstance(record_enquiry, dict)
+        else None
+    )
+    if not isinstance(record_requirements, dict):
+        record_requirements = {}
+    record_workflow = record_requirements.get("callback_workflow")
+    if not isinstance(record_workflow, dict):
+        record_workflow = {}
+    if (
+        record_requirements.get("callback_requested") is not True
+        or record_workflow.get("status") == "COLLECTING"
+    ):
+        return
     enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == record.conversation_id))
     conversation = db.get(Conversation, record.conversation_id)
     if enquiry is None or conversation is None:
@@ -532,6 +548,11 @@ def _update_callback_delivery_state(
     requirements = dict(enquiry.requirements or {})
     workflow = dict(requirements.get("callback_workflow") or {})
     callback = dict(requirements.get("callback_enquiry") or {})
+    if (
+        requirements.get("callback_requested") is not True
+        or workflow.get("status") == "COLLECTING"
+    ):
+        return
     current_request_id = workflow.get("request_id") or callback.get("request_id")
     if current_request_id != request_id:
         return

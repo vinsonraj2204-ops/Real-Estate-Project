@@ -3650,6 +3650,79 @@ def test_outbox_callback_success_is_idempotent_and_records_receipt(db, monkeypat
     )) == 1
 
 
+def test_callback_draft_request_id_waits_until_submission_for_one_receipt(db, monkeypatch):
+    conversation = db.get(Conversation, "integration-conversation")
+    enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == conversation.id))
+    monkeypatch.setattr(crm_integration, "_configuration", lambda: None)
+    request_id = "callback-draft-request"
+    draft_requirements = {
+        "callback_requested": True,
+        "callback_workflow": {
+            "request_id": request_id,
+            "status": "COLLECTING",
+        },
+        "callback_enquiry": {
+            "request_id": request_id,
+            "status": "COLLECTING",
+        },
+    }
+    enquiry.requirements = draft_requirements
+    record = IntegrationOutbox(
+        conversation_id=conversation.id,
+        payload={"enquiry": {"requirements": draft_requirements}},
+        status="pending",
+        attempts=0,
+        available_at=datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+    db.add(record)
+    db.commit()
+
+    crm_integration._update_callback_delivery_state(db, record, delivered=True)
+    assert enquiry.requirements["callback_workflow"]["status"] == "COLLECTING"
+    assert db.scalar(select(func.count(ChatMessage.id)).where(
+        ChatMessage.external_id == f"haven:callback:{request_id}:received",
+    )) == 0
+
+    not_submitted_requirements = {
+        **draft_requirements,
+        "callback_requested": False,
+        "callback_workflow": {**draft_requirements["callback_workflow"], "status": "SUBMITTING"},
+        "callback_enquiry": {**draft_requirements["callback_enquiry"], "status": "SUBMITTING"},
+    }
+    enquiry.requirements = not_submitted_requirements
+    record.payload = {"enquiry": {"requirements": not_submitted_requirements}}
+    db.commit()
+    crm_integration._update_callback_delivery_state(db, record, delivered=True)
+    assert enquiry.requirements["callback_workflow"]["status"] == "SUBMITTING"
+    assert db.scalar(select(func.count(ChatMessage.id)).where(
+        ChatMessage.external_id == f"haven:callback:{request_id}:received",
+    )) == 0
+
+    submitted_requirements = {
+        **not_submitted_requirements,
+        "callback_requested": True,
+        "callback_status": "SUBMITTING",
+        "preferred_callback_date": "2026-12-26",
+        "preferred_callback_time": "11:00",
+        "preferred_callback_at": "2026-12-26T05:30:00+00:00",
+        "preferred_callback_timezone": "Asia/Kolkata",
+        "callback_workflow": {**not_submitted_requirements["callback_workflow"], "status": "SUBMITTING"},
+    }
+    enquiry.requirements = submitted_requirements
+    record.payload = {"enquiry": {"requirements": submitted_requirements}}
+    enquiry.customer_name = "Test Customer"
+    enquiry.phone = "+919876543210"
+    enquiry.email = "test.customer@example.com"
+    db.commit()
+    crm_integration._update_callback_delivery_state(db, record, delivered=True)
+    crm_integration._update_callback_delivery_state(db, record, delivered=True)
+
+    assert enquiry.requirements["callback_workflow"]["status"] == "PENDING_ASSIGNMENT"
+    assert db.scalar(select(func.count(ChatMessage.id)).where(
+        ChatMessage.external_id == f"haven:callback:{request_id}:received",
+    )) == 1
+
+
 def test_outbox_callback_failure_logs_safe_reason_and_enables_retry(db, monkeypatch, caplog):
     conversation = db.get(Conversation, "integration-conversation")
     enquiry = db.scalar(select(Enquiry).where(Enquiry.conversation_id == conversation.id))
