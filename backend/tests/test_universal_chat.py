@@ -578,6 +578,34 @@ def test_telegram_phone_callback_syncs_once_and_leaves_pending_assignment(monkey
     assert "callback_requests" not in eq.requirements or len(eq.requirements["callback_requests"]) == 1
 
 
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ("no thanks", "Thanks for contacting HAVEN. Have a lovely day!"),
+        ("yes", "Of course! What else can I help you with?"),
+    ],
+)
+def test_callback_pending_assignment_accepts_post_submission_yes_no(reply, expected):
+    db = make_db()
+    eq = enquiry(db)
+    eq.customer_name = "Customer"
+    eq.requirements = {
+        "customer_name": "Customer",
+        "callback_requested": True,
+        "callback_status": "PENDING_ASSIGNMENT",
+        "callback_workflow": {
+            "status": "PENDING_ASSIGNMENT",
+            "assignment_status": "PENDING",
+        },
+        "universal_chat": {"state": universal_chat.PHONE_SUBMISSION},
+    }
+
+    turn = universal_chat.advance_universal_chat(db, eq, reply, "Asia/Kolkata")
+
+    assert turn.message == expected
+    assert eq.requirements["universal_chat"]["state"] == universal_chat.COMPLETED
+
+
 def test_telegram_live_chat_handoff_enters_waiting_state(monkeypatch):
     db = make_db()
     eq = enquiry(db)

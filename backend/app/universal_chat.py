@@ -638,8 +638,22 @@ def _advance_universal_chat_rules(
             now=now,
         )
 
-    if requirements.get("callback_requested"):
-        callback_status = callback_workflow.get("status")
+    callback_status = callback_workflow.get("status")
+    callback_is_pending = callback_status in {"PENDING_ASSIGNMENT", "RECORDED"}
+    callback_followup_already_handled = (
+        state == COMPLETED and callback_is_pending
+    )
+    if requirements.get("callback_requested") and not callback_followup_already_handled:
+        if callback_is_pending and _is_no(text):
+            flow["state"] = COMPLETED
+            requirements["universal_chat"] = flow
+            enquiry.requirements = requirements
+            return SalesTurn(message="Thanks for contacting HAVEN. Have a lovely day!")
+        if callback_is_pending and _is_yes(text):
+            flow["state"] = COMPLETED
+            requirements["universal_chat"] = flow
+            enquiry.requirements = requirements
+            return SalesTurn(message="Of course! What else can I help you with?")
         if (
             callback_status is None
             and _valid_callback_phone(requirements.get("phone") or enquiry.phone)
